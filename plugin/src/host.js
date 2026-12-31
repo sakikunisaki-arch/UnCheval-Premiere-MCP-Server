@@ -135,9 +135,10 @@ function createHost(ppro) {
   }
 
   /**
-   * The clips, ordered by track and position. `item` is only valid until the next change.
-   * `skip` says how many clips at the start of a track ("video0", "audio1") are counted but not read. Premiere 26.5.4
-   * returned the clips of a track in the order of time. With `brief`, the name and the source are left out.
+   * The clips, track by track, in the order in which Premiere keeps them. That is the order of time only as long as no
+   * clip was moved past another one (seen with 26.5.4). `item` is only valid until the next change.
+   * `skip` says how many clips at the start of a track ("video0", "audio1") are counted but not read.
+   * With `brief`, the name and the source are left out.
    */
   async function clips(sequence, { skip = new Map(), brief = false } = {}) {
     const found = [];

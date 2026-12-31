@@ -4,13 +4,18 @@
 //  * createSequenceFromMedia starts with the whole source on the timeline, so that clip is removed first.
 //  * Premiere can crash when it has to hand over every clip again after every change (docs/API確認.md). So the cuts
 //    are worked on together: put down all, set all In points, move all, and so on, with one reading after each step.
-//    The number of clips handed over then grows with the number of cuts, and not with its square.
+//    As long as all cuts fit into one batch (see below), the number of clips handed over grows with the number of cuts,
+//    and not with its square. Every further batch gets the finished cuts handed over again. So with many cuts from
+//    late in long sources it grows much faster. It is estimated before anything is made, and too many are refused.
 //  * Every cut is first put down in a slot of its own, behind the place where the finished program will end. The slot
 //    is wide enough for all that happens to the clip there. Then the clips move forward into empty space. So no clip
 //    ever comes to lie on another one, in whatever order Premiere carries out the actions of one transaction.
+//  * The slots are in the order of the finished program, and no clip ever moves past another one. Premiere 26.5.4 keeps
+//    its list of the clips as it was when they were put down. After a change of places the list is not in the order of
+//    time any more, and Premiere tells a wrong end of the sequence, also after saving and reopening.
 //  * An overwrite puts down the whole source, which may be hours long, and wipes out everything under it. The slots are
-//    filled from first to last, and shorter sources come before longer ones. So each clip takes away the surplus of the
-//    ones before it completely. Behind a shorter one, a piece of a longer one would be left over.
+//    filled from first to last, so each clip takes away the surplus of the ones before it. Where a clip is too short
+//    for that, its slot is moved back until nothing of a longer one can be left over behind it.
 //  * A sequence cannot be longer than 24 hours. If the slots need too much room, there is more than one batch.
 //  * The source's own In/Out points are never set. Each placed clip is trimmed on the timeline instead.
 //    Setting a clip's In point moves its start on some versions and not on others, so the distance to move
@@ -30,6 +35,15 @@ const SECOND = 254016000000n;
 // How much of the timeline the slots of one batch may take. Users report that Premiere stops at 24 hours.
 const ROOM = 8n * 3600n * SECOND;
 
+// How many clips Premiere may have to hand over for one build. Provisional: 26.5.4 crashed at about 41,500 and 61,500,
+// and did not at about 1,000 (docs/実機確認結果.md). Nothing in between has been tried.
+const LIMIT = 10000;
+// Clips that one cut brings: the picture and one of sound, as a stereo source does. How many a source really brings is
+// only known once it is on a sequence; no call of the API tells it before.
+const CLIPS_PER_CUT = 2;
+
+const ENDLESS = 1n << 80n; // Longer than any source.
+
 const MOVE = "位置を合わせる";
 
 const lane = (clip) => clip.kind + clip.track;
@@ -44,6 +58,7 @@ function createBuilder(ppro, host, ledger, options = {}) {
   const pause = options.pause || 100;
   const quiet = options.quiet || 500;
   const roomOfBatch = options.room || ROOM;
+  const limit = options.limit || LIMIT;
 
   const time = (ticks) => ppro.TickTime.createWithTicks(String(ticks));
   const near = (clip, a, b) => {
@@ -142,35 +157,75 @@ function createBuilder(ppro, host, ledger, options = {}) {
   }
 
   /**
-   * Give every cut its slot. A source without In/Out points is put down from its beginning, so it needs the room from
-   * there to the end of the cut; its surplus is taken away by the next one. With In/Out points a clip may have to grow
-   * in both directions, by the whole length of the source at most, and nothing of it ever leaves the slot.
+   * Give every cut its slot, in the order of the cuts. A source is put down from its In point to its Out point, or as a
+   * whole if it has none.
+   *  * A cut that begins behind the In point needs the room from there to the end of the cut. The surplus behind it is
+   *    taken away by the next clip, if that one reaches at least as far.
+   *  * A cut that begins before the In point makes the clip grow to the left, or to the right on versions that keep its
+   *    start. It gets the room for both, and nothing of the clip ever leaves the slot. The surplus of an earlier clip
+   *    must not lie where it grows, so its slot begins behind all of that.
    */
   function makeBatches(run, cuts) {
     const whole = (ticks) => ((ticks + run.frame - 1n) / run.frame) * run.frame;
+    const larger = (a, b) => (a > b ? a : b);
     const batches = [];
-    let used = 0n;
+    let free = 0n; // Where the last slot of the batch ends, counted from the start of its first one.
+    let covered = 0n; // How far anything that was put down reaches. No clip reaches less far than the ones before it.
     for (const cut of cuts) {
       const [start, end, from, to] = [cut.start, cut.end, cut.in, cut.out].map(BigInt);
-      const { marked, length } = run.media.get(cut.media_id);
-      const before = marked ? whole(length + SECOND) : 0n;
-      const size = before + whole((marked ? length : to) + SECOND);
-      if (!batches.length || used + size > roomOfBatch) {
+      const { firstIn, lastIn, firstOut, lastOut } = run.media.get(cut.media_id).section;
+      const grows = from < lastIn;
+      const before = grows ? whole(lastIn - from + SECOND) : 0n;
+      const left = from < firstIn ? from : firstIn;
+      const right = grows ? larger(lastOut, to) : to;
+      const size = before + whole(right - left + SECOND);
+      // What this clip takes away for certain, if picture and sound have points of their own. A second to spare, because
+      // the sound of a source can be longer than its picture.
+      const wipes = grows ? 0n : larger(firstOut - lastIn, 0n);
+      let slot = larger(free, whole(covered + SECOND - wipes));
+      if (!batches.length || slot + size > roomOfBatch) {
         batches.push([]);
-        used = 0n;
+        slot = 0n;
       }
-      batches[batches.length - 1].push({ cut, start, end, in: from, out: to, before, size, reach: marked ? 0n : length || 0n });
-      used += size;
+      batches[batches.length - 1].push({ cut, start, end, in: from, out: to, slot, at: slot + before, slotEnd: slot + size });
+      free = slot + size;
+      covered = slot + before + lastOut - firstIn;
     }
     for (const batch of batches) {
-      let slot = batch[batch.length - 1].end;
-      batch.sort((a, b) => (a.reach < b.reach ? -1 : Number(a.reach > b.reach)) || a.cut.index - b.cut.index);
-      for (const entry of batch) {
-        Object.assign(entry, { slot, at: slot + entry.before, slotEnd: slot + entry.size });
-        slot = entry.slotEnd;
-      }
+      const base = batch[batch.length - 1].end; // The finished program ends here.
+      for (const entry of batch) for (const place of ["slot", "at", "slotEnd"]) entry[place] += base;
     }
     return batches;
+  }
+
+  /**
+   * How many clips Premiere has to hand over for these batches, if every step takes effect at once. Each reading brings
+   * all clips on the sequence, also those of finished batches (see placeBatch for the steps).
+   */
+  function estimate(run, batches) {
+    let present = 0;
+    let total = CLIPS_PER_CUT; // The first clip, which is removed.
+    for (const batch of batches) {
+      present += batch.length * CLIPS_PER_CUT;
+      let readings = 4; // Put down, In points, Out points, moved.
+      if (batch.some((entry) => entry.cut.disabled)) readings += 1;
+      if (batch.some((entry) => run.media.get(entry.cut.media_id).section.firstOut <= entry.in)) readings += 1; // Out first.
+      total += readings * present;
+    }
+    return total + present; // The server reads everything once more.
+  }
+
+  /** The batches for this plan and what they will cost. Too much is refused here, before anything has been made. */
+  function planWork(run, cuts) {
+    const batches = makeBatches(run, cuts);
+    const work = { estimated_clips: estimate(run, batches), limit, batches: batches.length };
+    if (work.estimated_clips <= limit) return { batches, work };
+    let fit = cuts.length - 1;
+    while (fit > 1 && estimate(run, makeBatches(run, cuts.slice(0, fit))) > limit) fit -= 1;
+    throw new StepError("too_many_clips",
+      `Premiere から受け取るクリップが約 ${work.estimated_clips} 個になる見込みで、上限の ${limit} 個を超えるため、`
+      + "始めませんでした（多すぎると Premiere が異常終了することがあります）。カットを分けて、別々のシーケンスとして"
+      + `頼んでください。前から ${fit} カットまでなら作れます。`, { ...work, cuts_that_fit: fit });
   }
 
   /** Which clip belongs to which cut, right after they were put down. Returns what is wrong, or null. */
@@ -220,9 +275,9 @@ function createBuilder(ppro, host, ledger, options = {}) {
     // Wherever the In point moves the clip, it has to stay in its slot.
     const cramped = clips.filter((clip) => {
       const { slot, slotEnd, in: from, out: to } = clip.entry;
-      const zero = clip.start - clip.in; // Where the beginning of the source would lie.
-      const left = zero + from < clip.start ? zero + from : clip.start;
-      const right = zero + to > clip.start + to - from ? zero + to : clip.start + to - from;
+      const grows = from < clip.in; // To the left, or to the right if the start stays where it is.
+      const left = grows ? clip.start - (clip.in - from) : clip.start;
+      const right = clip.start + (grows ? (clip.out > to ? clip.out : to) - from : to - clip.in);
       return left < slot - AUDIO_SLACK || right > slotEnd + AUDIO_SLACK;
     });
     if (cramped.length) {
@@ -313,21 +368,36 @@ function createBuilder(ppro, host, ledger, options = {}) {
     return marks;
   }
 
-  /** Whether each source has In/Out points, and how long it is. The length is not needed for a single one without. */
+  /**
+   * The section of each source that will be put down: from its In point to its Out point, or all of it. Picture and sound
+   * can have points of their own, so there is a first and a last one. The length is not needed for a single source
+   * without points.
+   */
   async function measure(run, marks) {
     for (const [id, entry] of run.media) {
       const known = Object.values(marks[id]).filter(Boolean);
       // Premiere 26.5.4 answers with a large negative time when there is no In or Out point.
       const without = known.length > 0 && known.every((mark) => BigInt(mark.in) < 0n && BigInt(mark.out) < 0n);
-      entry.marked = !without;
-      entry.length = null;
-      if (without && run.media.size === 1) continue;
-      try {
-        entry.length = await host.duration(entry.clip);
-      } catch (error) {
-        throw new StepError("no_duration",
-          `素材「${entry.name}」の長さを読めないため、始めませんでした。${(error && error.message) || error}`);
+      let length = null;
+      if (!without || run.media.size > 1) {
+        try {
+          length = await host.duration(entry.clip);
+        } catch (error) {
+          throw new StepError("no_duration",
+            `素材「${entry.name}」の長さを読めないため、始めませんでした。${(error && error.message) || error}`);
+        }
       }
+      if (without) {
+        // The length of a single source does not matter: every clip reaches equally far. No cut is behind its end.
+        const end = length === null ? ENDLESS : length;
+        entry.section = { firstIn: 0n, lastIn: 0n, firstOut: end, lastOut: end };
+        continue;
+      }
+      // A point that is not set stands for that end of the source. If none can be read, they may be anywhere.
+      const ins = known.length ? known.map((mark) => (BigInt(mark.in) < 0n ? 0n : BigInt(mark.in))) : [0n, length];
+      const outs = known.length ? known.map((mark) => (BigInt(mark.out) < 0n ? length : BigInt(mark.out))) : [0n, length];
+      const [first, last] = [(list) => list.reduce((a, b) => (b < a ? b : a)), (list) => list.reduce((a, b) => (b > a ? b : a))];
+      entry.section = { firstIn: first(ins), lastIn: last(ins), firstOut: first(outs), lastOut: last(outs) };
     }
   }
 
@@ -474,11 +544,12 @@ function createBuilder(ppro, host, ledger, options = {}) {
         const marks = await marksOf(run);
         const marksBefore = JSON.stringify(marks);
         await measure(run, marks);
+        const { batches, work } = planWork(run, plan.cuts);
         await createSequence(run, plan);
         run.step = "最初のクリップを外す";
         const first = await clearFirstClips(run);
         if (first.length) checkAudio(run, "最初のクリップ", plan.cuts[0].media_id, first);
-        for (const batch of makeBatches(run, plan.cuts)) await placeBatch(run, batch);
+        for (const batch of batches) await placeBatch(run, batch);
         await addMarkers(run, plan.cuts);
         run.step = "素材の In/Out 点の確認";
         await sleep(quiet); // From here on everything is read, here and by the server.
@@ -493,6 +564,7 @@ function createBuilder(ppro, host, ledger, options = {}) {
           completed_cuts: run.completed,
           first_clips_removed: first.length,
           source_marks_unchanged: true,
+          ...work,
         };
         ledger.finish(plan.request_id, "done", result);
         return result;

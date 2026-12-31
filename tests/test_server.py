@@ -183,6 +183,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             ),
             "marker comment": lambda s: s["markers"][0].update(comment="違う"),
             "length": lambda s: s.update(end=str(181 * FRAME)),
+            "order in Premiere's own list": lambda s: s["clips"].insert(0, s["clips"].pop(1)),
         }
         async with self.panel():
             for index, (label, change) in enumerate(changes.items()):
@@ -191,6 +192,9 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                     answer = await self.call("premiere_build_sequence", REQUEST | {"request_id": f"d-{index}"})
                     self.assertFalse(answer["ok"])
                     self.assertTrue(answer["changed"] and answer["differences"], answer)
+                    if label.startswith("order"):  # Every clip is in its place, so nothing else is said to be wrong.
+                        wanted = ["V1: Premiere does not keep the clips in the order of time"]
+                        self.assertEqual(answer["differences"], wanted)
 
     @with_client
     async def test_invalid_input_never_reaches_premiere(self) -> None:
