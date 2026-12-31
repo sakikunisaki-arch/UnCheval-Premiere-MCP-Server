@@ -8,6 +8,7 @@ import contextlib
 import io
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -192,6 +193,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_script_does_not_say_that_all_is_well_when_something_is_open(self) -> None:
         for arguments, scene, typed, mark in (
             (("two",), "silent-source", "1\n2\n", "[未確認]"),
+            (("cutoff",), "slow-silent", "", "[未確認]"),
             (("build",), "", "", "[未検証]"),  # No sequence was open, so it cannot be seen whether one changes.
         ):
             with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
@@ -242,6 +244,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         for arguments, panel, typed, checks in (
             (("two",), {"scene": "two-sources"}, "2\n1\n", 5),
             (("many", "50"), {}, "", 3),
+            (("many", "50", "--whole"), {}, "", 3),
             (("cutoff",), {"scene": "slow"}, "", 5),
             (("switch",), {"switch_at": 30}, "", 4),
         ):
@@ -250,6 +253,40 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
                 code, output = await self.run_script(folder, *arguments, typed=typed)
                 self.assertEqual(await self.sequences_created(), 1, output)
                 self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
+                if arguments[0] == "many":
+                    batches = re.search(r"見積もり: \d+ 個（上限 10000 個） / 分割数: (\d+)", output)
+                    self.assertIsNotNone(batches, output)
+                    self.assertEqual(int(batches[1]) > 1, "--whole" in arguments, output)  # Long and short stretches.
+
+    async def test_the_script_shows_the_estimate_of_a_build_that_was_refused(self) -> None:
+        await self.start_panel()
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "many", "500", "--whole")
+        self.assertEqual(await self.sequences_created(), 0, output)
+        self.assertEqual((code, output.count("[未検証]"), output.count("合格]")), (1, 1, 0), output)
+        self.assertRegex(output, r"見積もり: \d{5,} 個（上限 10000 個） / 分割数: \d+")
+
+    async def test_too_many_clips_are_refused_before_anything_is_made(self) -> None:
+        cuts = [{"media_id": "source-1", "in_frame": n * 399, "out_frame": n * 399 + 15} for n in range(500)]
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel()
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+
+            async def build(some: list[dict]) -> dict:
+                request = REQUEST | {"cuts": some}
+                return (await client.call_tool("premiere_build_sequence", request)).structured_content
+
+            refused = await build(cuts)
+            self.assertEqual(
+                (refused["ok"], refused["changed"], refused["code"]), (False, False, "too_many_clips"), refused
+            )
+            self.assertNotIn("uncertain", refused)
+            built = await build(cuts[: refused["details"]["cuts_that_fit"]])  # The request_id is free again.
+            self.assertTrue(built["ok"], built)
+            self.assertEqual((built["work"]["limit"], built["work"]["batches"] > 1), (10000, True), built)
+            self.assertLessEqual(built["work"]["estimated_clips"], 10000)
+        self.assertEqual(await self.sequences_created(), 1)  # Only the second one; counting stops the panel.
 
     async def test_connection_lost_in_the_middle_of_a_build(self) -> None:
         bridge = Bridge(self.settings)

@@ -47,6 +47,8 @@ SERVER_INSTRUCTIONS = (
     "If 'uncertain' is true, do not start a new build: read the sequence first, or send the same request_id again, "
     "which never builds twice. If ok is false, tell the user the 'error' and what 'remains' in the project. "
     "If 'unconfirmed' is there, tell the user what could not be checked. "
+    "If the code is 'too_many_clips', nothing was made: split the cuts into several sequences of at most "
+    "'cuts_that_fit' cuts, and ask the user before doing so. "
     "A value of '取得不可' means that Premiere does not provide it; do not guess it. '未設定' means not set."
 )
 
@@ -150,7 +152,9 @@ class Tools:
         """Create a NEW sequence, place the cuts on it one after the other, and check the result by reading it back.
 
         Existing sequences and the In/Out points of the source are never changed. If the name is taken, nothing is
-        created. Sending the same request_id again returns the first outcome and never builds twice.
+        created. Sending the same request_id again returns the first outcome and never builds twice. Many cuts from late
+        in long sources can be too much for Premiere. They are refused with the code 'too_many_clips' before anything is
+        made, and 'cuts_that_fit' says how many of the first cuts would do.
 
         Args:
             request_id: An ID you make up for this build, for example 'cutplan-0001'. Use a new one for new content.
@@ -218,9 +222,10 @@ class Tools:
             known.record = _uncertain_record(str(exc))
             return _error(exc, hint=_uncertain_hint(plan.name))
         known.record = {"state": "done", "sequence_id": result["sequence_id"]}
-        return await self._verify(plan, result["sequence_id"])
+        return await self._verify(plan, result["sequence_id"], result)
 
-    async def _verify(self, plan: Plan, sequence_id: str) -> dict[str, Any]:
+    async def _verify(self, plan: Plan, sequence_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        """`result` is what the panel said when it had finished."""
         try:
             answer = await self._read(None, sequence_id)
         except BridgeError as exc:
@@ -239,6 +244,8 @@ class Tools:
                 "differences": found[:MAX_DIFFERENCES],
                 "difference_count": len(found),
             }
+        if "estimated_clips" in result:
+            outcome["work"] = {key: result.get(key) for key in ("estimated_clips", "limit", "batches")}
         doubts = unconfirmed(plan, answer)
         if doubts:
             outcome["unconfirmed"] = doubts
@@ -270,7 +277,7 @@ class Tools:
         if state == "done" and contents:
             media = (await self.bridge.request("list_media", {"ids": sorted({cut.media_id for cut in cuts})}))["media"]
             plan = make_plan(request_id, name, cuts, project_id, media)
-            return (await self._verify(plan, sequence_id)) | {"replayed": True}
+            return (await self._verify(plan, sequence_id, record.get("outcome") or {})) | {"replayed": True}
         reason = (record.get("outcome") or {}).get("message", "no reason stored")
         errors = {
             "done": "This request was completed before, but its sequence cannot be read in the open project.",

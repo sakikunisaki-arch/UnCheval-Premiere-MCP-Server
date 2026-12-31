@@ -533,3 +533,100 @@ test("a source that starts elsewhere than its In/Out points say stops the build 
   assert.equal(error.details.changed, true);
   assert.equal(fake.log.some((line) => /^(setIn|setOut|move)/.test(line)), false);
 });
+
+// ---------------------------------------------------------------- long sources, and the limit for what is handed over
+
+const HOUR = 107892; // Frames, at 29.97 fps.
+const LIMIT = 10000;
+/** 15 frames each, from the whole length between two frames of the source, not in the order of time. */
+const spreadCuts = (count, first, last) => Array.from({ length: count }, (_, index) => {
+  const from = first + Math.floor((((index * 37) % count) * (last - first - 15)) / (count - 1));
+  return cut(index, index * 15, from, from + 15, { disabled: index % 10 === 9 });
+});
+const rowsOf = (cuts) => cuts.map((one, index) => [index * 15, index * 15 + 15, Number(BigInt(one.in) / FRAME), one.disabled]);
+const sourceOf = (frames, marks) => [{ name: "長い素材.mov", frames, id: "source-1", ...(marks ? { markIn: marks[0], markOut: marks[1] } : {}) }];
+
+for (const [what, marks, first, last] of [
+  ["inside the In/Out points", [150000, 160000], 150000, 160000],
+  ["before the In point", [3000, 9000], 0, 2900],
+  ["behind the Out point", [100, 400], 500, 3000],
+  ["on both sides of short In/Out points", [1500, 1510], 0, 3000],
+  ["partly before the In point and partly inside", [6000, 30000], 0, 20000],
+  ["at the start of In/Out points around almost everything", [10, 199990], 10, 3000],
+]) {
+  test(`a marked source takes no more room than its points and the cuts need: ${what}`, async () => {
+    for (const [inPoint, reverse] of [["trim", false], ["slip", false], ["trim", true], ["slip", true]]) {
+      const fake = createFakePremiere({ inPoint, reverse, sources: sourceOf(200000, marks) });
+      const cuts = spreadCuts(40, first, last);
+      const steps = [];
+      await handlersFor(fake)("build", fixedPlan({ cuts }), (step) => steps.push(step));
+      for (const kind of ["video", "audio"]) assert.deepEqual(placed(fake.sequences[0], kind), rowsOf(cuts), `${kind} ${inPoint}`);
+      assert.equal(steps.filter((step) => step.includes("置いた結果の確認")).length, 1, "all cuts fit into one batch");
+      assert.deepEqual(fake.media[0].marks, { in: BigInt(marks[0]) * FRAME, out: BigInt(marks[1]) * FRAME });
+    }
+  });
+}
+
+for (const [hours, name, marks, count, fits] of [
+  [1, "no In/Out points", null, 100, true],
+  [1, "no In/Out points", null, 500, false],
+  [2, "no In/Out points", null, 100, true],
+  [2, "no In/Out points", null, 500, false],
+  [2, "In/Out points around almost everything", (end) => [30, end - 30], 100, true],
+  [2, "In/Out points around almost everything", (end) => [30, end - 30], 500, false],
+  [2, "In/Out points around one minute", () => [100000, 101800], 100, true],
+  [2, "In/Out points around one minute", () => [100000, 101800], 500, true],
+  [2, "In/Out points in the middle, and cuts from everywhere", (end) => [end / 2, end / 2 + 1800, "everywhere"], 100, true],
+  [2, "In/Out points in the middle, and cuts from everywhere", (end) => [end / 2, end / 2 + 1800, "everywhere"], 500, false],
+  [2, "In/Out points at the end, and cuts from everywhere", (end) => [end - 1800, end, "everywhere"], 100, false],
+  [2, "In/Out points at the end, and cuts from everywhere", (end) => [end - 1800, end, "everywhere"], 500, false],
+  [10, "no In/Out points", null, 100, false],
+  [10, "no In/Out points", null, 500, false],
+]) {
+  test(`${count} cuts from ${hours} h with ${name} ${fits ? "stay below the limit" : "are refused before anything is made"}`, async () => {
+    let items = 0;
+    const end = hours * HOUR;
+    const points = marks && marks(end);
+    const fake = createFakePremiere({ sources: sourceOf(end, points), onItems: (some) => { items += some; } });
+    const cuts = points && !points[2] ? spreadCuts(count, points[0], points[1]) : spreadCuts(count, 0, end);
+    const handle = handlersFor(fake);
+    const plan = fixedPlan({ cuts });
+    if (fits) {
+      const result = await handle("build", plan, () => {});
+      await handle("read_sequence", { id: result.sequence_id }); // The check of the server.
+      assert.deepEqual(placed(fake.sequences[0], "video"), rowsOf(cuts));
+      assert.ok(items <= LIMIT, `${items} clips were handed over`);
+      assert.ok(items <= result.estimated_clips && items >= result.estimated_clips * 0.9, `${items}, estimated ${result.estimated_clips}`);
+      return;
+    }
+    const error = await failure(handle("build", plan, () => {}));
+    assert.equal(error.code, "too_many_clips");
+    assert.equal(error.details.changed, false);
+    assert.ok(error.details.estimated_clips > LIMIT && error.details.limit === LIMIT && error.details.batches > 1, JSON.stringify(error.details));
+    assert.deepEqual([fake.sequences.length, items, fake.log.length], [0, 0, 0]);
+    assert.deepEqual(await handle("find_build", { request_id: plan.request_id }), { record: null });
+  });
+}
+
+test("the refusal says how many cuts would do, and that many can be built with the same request_id", async () => {
+  const fake = createFakePremiere({ sources: sourceOf(2 * HOUR) });
+  const handle = handlersFor(fake);
+  const cuts = spreadCuts(500, 0, 2 * HOUR);
+  const error = await failure(handle("build", fixedPlan({ cuts }), () => {}));
+  const some = error.details.cuts_that_fit;
+  assert.match(error.message, new RegExp(`分けて.*${some} カット`));
+  const more = await failure(handle("build", fixedPlan({ cuts: cuts.slice(0, some + 1) }), () => {}));
+  assert.equal(more.code, "too_many_clips");
+  const result = await handle("build", fixedPlan({ cuts: cuts.slice(0, some) }), () => {});
+  assert.equal(result.completed_cuts.length, some);
+  assert.ok(result.estimated_clips <= LIMIT && result.batches > 1);
+});
+
+test("In/Out points that cannot be read are given room for the worst case", async () => {
+  for (const [markIn, markOut] of [[4000, 4500], [0, 5000], [10, 20]]) {
+    const fake = createFakePremiere({ sources: sourceOf(5000, [markIn, markOut]) });
+    fake.media[0].getInPoint = async () => { throw new Error("not available"); };
+    await handlersFor(fake)("build", fixedPlan(), () => {});
+    assert.deepEqual(placed(fake.sequences[0], "video"), EXPECTED, `marks ${markIn}-${markOut}`);
+  }
+});

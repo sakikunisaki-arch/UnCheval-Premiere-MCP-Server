@@ -5,7 +5,8 @@
 // PANEL_SCENE: two-sources (2 and 1 audio tracks), silent-source (1 and 0, and nothing is known about audio),
 // existing (a sequence is open already), refused (every build stops before anything is made), damaged (adding the
 // marker shortens the first cut), dies (the panel is gone at the first question about the status after a build), slow
-// (a build takes long enough to be cut off), forgets (slow, and the panel knows nothing about earlier builds), or
+// (a build takes long enough to be cut off), slow-silent (slow, without audio, and nothing is known about that),
+// forgets (slow, and the panel knows nothing about earlier builds), or
 // creation-unknown (creating fails after the fact, and the list of sequences cannot be read any more).
 "use strict";
 
@@ -27,6 +28,7 @@ const scenes = {
     { name: "b.mov", frames: 3000, id: "source-2", audioTracks: 0 },
   ] },
   slow: { slow: 3 },
+  "slow-silent": { slow: 3, sources: [{ name: "a.mov", frames: 5000, id: "source-1", audioTracks: 0 }] },
   forgets: { slow: 3 },
   refused: { onList: () => { throw new Error("list failed"); } },
   "creation-unknown": {

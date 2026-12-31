@@ -4,6 +4,7 @@
     uv run python tests/verify_premiere.py reopen    check it again after saving, closing and opening the project
     uv run python tests/verify_premiere.py two       cuts from two sources, for example with different audio
     uv run python tests/verify_premiere.py many 50   how long 50 (or 100) cuts take
+    uv run python tests/verify_premiere.py many 50 --whole    the same with cuts from the whole length of the source
     uv run python tests/verify_premiere.py cutoff    this program cuts the connection while the cuts are being placed
     uv run python tests/verify_premiere.py switch    another project is opened while the cuts are being placed
 
@@ -321,9 +322,13 @@ def new_request(label: str, cuts: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def many_cuts(source: dict[str, Any], count: int) -> list[dict[str, Any]]:
-    """Short cuts from all over the first 390 frames; every tenth one is disabled."""
-    starts = [(index * 37) % 360 for index in range(count)]
+def many_cuts(source: dict[str, Any], count: int, whole: bool = False) -> list[dict[str, Any]]:
+    """Short cuts from all over the first 390 frames, or the whole source; every tenth one is disabled."""
+    if whole:  # Evenly spread from the first frame to the last one, but not in the order of time.
+        last = source["duration_frames"] - LONG
+        starts = [(index * 37 % count) * last // max(count - 1, 1) for index in range(count)]
+    else:
+        starts = [(index * 37) % 360 for index in range(count)]
     return [
         {"media_id": source["media_id"], "in_frame": start, "out_frame": start + LONG, "disabled": index % 10 == 9}
         for index, start in enumerate(starts)
@@ -379,18 +384,33 @@ async def two(session: ClientSession) -> int:
     return finish(report, "Premiere で開き、2 つの素材の音がそれぞれ正しく鳴るかも確かめてください。")
 
 
-async def many(session: ClientSession, count: int) -> int:
+def show_work(answer: dict[str, Any]) -> None:
+    """What the panel worked out before it made anything; a refused build has it in the details."""
+    work = answer.get("work") or answer.get("details") or {}
+    if "estimated_clips" in work:
+        print(
+            f"  受け取るクリップの見積もり: {work['estimated_clips']} 個（上限 {work['limit']} 個）"
+            f" / 分割数: {work['batches']}"
+        )
+
+
+async def many(session: ClientSession, count: int, whole: bool) -> int:
     report = Report()
     await connected(session)
     source = choose(await all_media(session))
-    request = new_request(f"{count}カットテスト", many_cuts(source, count))
-    print(f"{count} カットを並べています。終わるまで Premiere を操作しないでください…")
+    request = new_request(f"{count}カット{'全体' if whole else ''}テスト", many_cuts(source, count, whole))
+    place = f"素材全体（{source['duration_frames']} フレーム）" if whole else "素材の先頭 390 フレーム"
+    print(f"{place}から取った {count} カットを並べています。終わるまで Premiere を操作しないでください…")
     began = time.monotonic()
     answer = await call(session, "premiere_build_sequence", request)
     seconds = time.monotonic() - began
-    save(f"verify_many_{count}.json", {"seconds": seconds, "request": request, "answer": answer})
+    step = f"many_{count}{'_whole' if whole else ''}"
+    save(f"verify_{step}.json", {"seconds": seconds, "request": request, "answer": answer})
+    show_work(answer)
+    if never_began(answer):
+        return 1
     if not answer["ok"]:
-        show_failed_build(answer, f"many_{count}")
+        show_failed_build(answer, step)
         print(f"止まるまでの時間: {seconds:.1f} 秒")
         return 1
     done = answer["sequence"]
@@ -452,6 +472,7 @@ async def cutoff() -> int:
         read = await call(session, "premiere_read_sequence", {"sequence_name": request["sequence_name"]})
         report.check("同じ名前のシーケンスが 1 本だけある", read["ok"], read.get("error"))
         await watch(session, report)
+    show_unconfirmed(report, again)
     return finish(report, "Premiere で、作られたシーケンスが 1 本だけであることも見てください。")
 
 
@@ -504,7 +525,7 @@ def finish(report: Report, next_step: str) -> int:
     return 0
 
 
-async def main(step: str, count: int) -> int:
+async def main(step: str, count: int, whole: bool) -> int:
     if step == "cutoff":
         return await cutoff()
     server = StdioServerParameters(
@@ -514,7 +535,7 @@ async def main(step: str, count: int) -> int:
         await session.initialize()
         try:
             if step == "many":
-                return await many(session, count)
+                return await many(session, count, whole)
             steps = {"build": build, "reopen": reopen, "two": two, "switch": switch}
             return await steps[step](session)
         except Stop as exc:
@@ -528,5 +549,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Premiere の実機で固定テストを行います。")
     parser.add_argument("step", choices=("build", "reopen", "two", "many", "cutoff", "switch"))
     parser.add_argument("count", nargs="?", type=int, default=50, choices=range(1, 501), metavar="カット数")
+    parser.add_argument("--whole", action="store_true", help="many で、素材の先頭だけでなく全体からカットを取る")
     options = parser.parse_args()
-    raise SystemExit(asyncio.run(main(options.step, options.count)))
+    if options.whole and options.step != "many":
+        parser.error("--whole は many と一緒に使います。")
+    raise SystemExit(asyncio.run(main(options.step, options.count, options.whole)))

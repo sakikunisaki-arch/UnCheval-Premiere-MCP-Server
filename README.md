@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A local MCP server and a UXP plugin that put a cut list made by the UnCheval editing app on a **new** Adobe Premiere sequence, and read it back to check it.
 
-It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The sequence of the fixed test was still the same after saving and reopening the project. **With 0.1.1 and 0.1.2, Premiere crashed with 100 cuts.** The current 0.1.3 places the cuts in a new way, and the fixed test, 50 cuts and 100 cuts passed. 100 cuts were tried only twice, so it is not certain that the crash is gone: always save the project before placing cuts. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
+It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The sequence of the fixed test was still the same after saving and reopening the project. **With 0.1.1 and 0.1.2, Premiere crashed with 100 cuts.** 0.1.3 places the cuts in a new way, and the fixed test, 50 cuts and 100 cuts passed. 100 cuts were tried only twice, so it is not certain that the crash is gone: always save the project before placing cuts. **The current 0.1.4 adds safeguards for long sources and many cuts, and has not been checked on a real host yet.** Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
 
 This is an independent project. It is not made, endorsed or supported by Adobe. Adobe Premiere is a trademark of Adobe.
 
@@ -15,6 +15,8 @@ MCP client ──stdio── MCP server (Python) ──ws://127.0.0.1── UXP 
 ```
 
 UXP cannot listen for connections, so the panel calls the server. The server listens on `127.0.0.1` only and refuses anyone without the shared token.
+
+**Why the panel asks for `"domains": "all"`:** this is the form that Adobe's documentation shows. There is no official example that allows only `ws://127.0.0.1` and a port. `all` is a permission to connect to any address. The address that the panel really uses is fixed to `127.0.0.1` [in the code](plugin/src/connection.js), and nothing is sent anywhere else.
 
 ## Setup (Mac)
 
@@ -52,6 +54,17 @@ Rules of `premiere_build_sequence`:
 - If it fails halfway, `remains` says what is left in the project. Nothing is deleted automatically.
 - If the file says that it has audio and no audio clip was placed, the build fails. If there is no information about audio and none was placed, `unconfirmed` says 「音声は未確認」 (audio not confirmed).
 - All media of one sequence must have the same frame rate in this version.
+- **The number of cuts and the length of the sources are limited.** One request can hold up to 500 cuts. With many cuts from late in long sources, Premiere has to hand over far more clips, which may crash it. So the number is estimated before anything is made. Above the limit (10,000 for now) nothing is created, and the answer has the code `too_many_clips`.
+
+  | Where the cuts come from | Rough number for one sequence |
+  | :--- | :--- |
+  | The first minute of a source, or In/Out points one minute apart | 500 cuts |
+  | The first 10 minutes of a source | about 350 cuts |
+  | All of a source of 1 hour | about 150 cuts |
+  | All of a source of 2 hours | about 110 cuts |
+  | All of a source of 10 hours | about 50 cuts |
+
+  These numbers are calculated for short cuts spread evenly over a source with one audio clip; they were not measured on a real host. **A source that brings two or more audio clips needs more than the estimate says**, because there is no way to know their number in advance. Use fewer cuts then.
 
 There is no switch for write access like the `RESOLVE_MCP_ALLOW_WRITE` of the sibling server. The only thing this server writes is a new sequence.
 
@@ -87,6 +100,7 @@ Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity
 | `cannot_listen` | Another AI app or the connection check is using this server. Close it |
 | `sequence_exists` | Use another sequence name. Existing sequences are never overwritten |
 | `uncertain: true` | Do not start a new build. Read the sequence, or send the same `request_id` again |
+| `too_many_clips` | Too many cuts, or too many from late in long sources. Nothing was created. Split them into several sequences of at most `cuts_that_fit` cuts |
 | `not_applied` | Premiere did not carry out a step. `remains` says what is left |
 | `creation_unknown`, `previously_uncertain` | It is not known whether the sequence was created. Look for its name in Premiere, delete it if it is not wanted, then use a new `request_id` |
 | `audio_missing` | Audio that should be there was not placed. Check the audio of the source, and the sequence in `remains` |
@@ -94,15 +108,15 @@ Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity
 
 ## Automated tests
 
-There are 123 tests: 70 in Python and 53 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
+There are 147 tests: 72 in Python and 75 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
 
-The 70 Python tests:
+The 72 Python tests:
 
 ```bash
 uv run python -m unittest discover -s tests
 ```
 
-The 53 panel tests:
+The 75 panel tests:
 
 ```bash
 node --test "tests/plugin/*.test.js"
