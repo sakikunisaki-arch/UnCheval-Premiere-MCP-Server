@@ -1,0 +1,108 @@
+# UnCheval-Premiere-MCP-Server
+
+English | [日本語](README.ja.md)
+
+A local MCP server and a UXP plugin that put a cut list made by the UnCheval editing app on a **new** Adobe Premiere sequence, and read it back to check it.
+
+It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The state after saving and reopening was checked by hand only. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
+
+This is an independent project. It is not made, endorsed or supported by Adobe. Adobe Premiere is a trademark of Adobe.
+
+## How it works
+
+```text
+MCP client ──stdio── MCP server (Python) ──ws://127.0.0.1── UXP panel (inside Premiere)
+```
+
+UXP cannot listen for connections, so the panel calls the server. The server listens on `127.0.0.1` only and refuses anyone without the shared token.
+
+## Setup (Mac)
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run this in this folder:
+
+   ```bash
+   uv sync --python 3.12
+   ```
+
+2. Put the panel into Premiere: steps 2 and 3 of the [instructions](docs/実機確認手順書.md) (Japanese) to try it, step 9 to keep it installed.
+3. Run this, enter the port and token it prints in the panel, and press 「保存して接続」 (save and connect). 「合格」 means that it works.
+
+   ```bash
+   uv run python -m uncheval_premiere_mcp_server --check
+   ```
+
+Windows works the same way, but has not been checked with a real Premiere yet.
+
+## Tools
+
+| Tool | What it does |
+| :--- | :--- |
+| `premiere_get_status` | Connection, version, project name, active sequence name |
+| `premiere_list_media` | ID, name, path, fps, DF/NDF, resolution, start timecode, length and audio of the media. `取得不可` means "not available", `未設定` "not set" |
+| `premiere_build_sequence` | Puts cuts on a new sequence and checks them by reading them back. It answers with counts and lengths; `premiere_read_sequence` lists the clips |
+| `premiere_read_sequence` | Reads all video and audio clips and markers |
+
+Rules of `premiere_build_sequence`:
+
+- A cut is given in source frames counted from 0: `in_frame` is included, `out_frame` is not. Cuts are placed one after the other without gaps.
+- Nothing is created if the name is taken. Existing sequences and the In/Out points of the source are never changed.
+- `request_id` is required. Sending the same one again returns the first outcome; it never builds twice.
+- If the connection breaks, the answer has `uncertain: true`. Read the sequence, or send the same `request_id` again.
+- If it fails halfway, `remains` says what is left in the project. Nothing is deleted automatically.
+- All media of one sequence must have the same frame rate in this version.
+
+There is no switch for write access like the `RESOLVE_MCP_ALLOW_WRITE` of the sibling server. The only thing this server writes is a new sequence.
+
+## Adding it to an AI app
+
+Replace `/path/to` with the place of this folder. **Only one app can use it at a time**, because it uses one port.
+
+**Claude Code** (run it in the folder where you want to use it; it works only in that folder)
+
+```bash
+claude mcp add --transport stdio uncheval-premiere -- /path/to/UnCheval-Premiere-MCP-Server/.venv/bin/python -m uncheval_premiere_mcp_server
+```
+
+**LM Studio**: open `mcp.json` ("Edit mcp.json" under Program or Integrations / MCP) and add the contents of [configs/mac_mcp.json](configs/mac_mcp.json) to `mcpServers`. Use a model that can call tools.
+
+**Antigravity**: add the same to `mcpServers` in `~/.gemini/config/mcp_config.json`.
+
+Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity_mcp.json`.
+
+| Variable | Meaning |
+| :--- | :--- |
+| `PREMIERE_MCP_PORT` | Port to listen on (default `47653`) |
+| `PREMIERE_MCP_TOKEN` | Shared token, 16 or more ASCII characters without spaces. If it is not set, one is created in `~/.uncheval-premiere-mcp/token` |
+| `PREMIERE_MCP_LOG_LEVEL` | Detail of the log, which goes to stderr |
+
+`uv run python -m uncheval_premiere_mcp_server --show-token` prints the port and token to enter in the panel.
+
+## Troubleshooting
+
+| Message | What to do |
+| :--- | :--- |
+| `not_connected` | Open the panel in Premiere and press 「再接続」 (reconnect). Check the port and token |
+| `cannot_listen` | Another AI app or the connection check is using this server. Close it |
+| `sequence_exists` | Use another sequence name. Existing sequences are never overwritten |
+| `uncertain: true` | Do not start a new build. Read the sequence, or send the same `request_id` again |
+| `not_applied` | Premiere did not carry out a step. `remains` says what is left |
+
+## Automated tests
+
+There are 74 tests: 50 in Python and 24 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
+
+The 50 Python tests:
+
+```bash
+uv run python -m unittest discover -s tests
+```
+
+The 24 panel tests:
+
+```bash
+node --test "tests/plugin/*.test.js"
+```
+
+## License
+
+[MIT](LICENSE)

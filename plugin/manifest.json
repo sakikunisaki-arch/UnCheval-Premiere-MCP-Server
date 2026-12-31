@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 5,
+  "id": "com.uncheval.premiere.mcp.poc",
+  "name": "UnCheval Premiere MCP",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": {
+    "app": "premierepro",
+    "minVersion": "26.5.0"
+  },
+  "requiredPermissions": {
+    "network": {
+      "domains": "all"
+    }
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "unchevalMcpPanel",
+      "label": { "default": "UnCheval Premiere MCP" },
+      "minimumSize": { "width": 280, "height": 360 },
+      "maximumSize": { "width": 2000, "height": 2000 },
+      "preferredDockedSize": { "width": 320, "height": 480 },
+      "preferredFloatingSize": { "width": 360, "height": 520 }
+    }
+  ]
+}

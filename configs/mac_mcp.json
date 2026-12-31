@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "UnCheval-Premiere-MCP-Server": {
+      "command": "/path/to/UnCheval-Premiere-MCP-Server/.venv/bin/python",
+      "args": [
+        "-m",
+        "uncheval_premiere_mcp_server"
+      ]
+    }
+  }
+}

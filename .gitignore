@@ -1,0 +1,50 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+
+# Secrets and settings of one computer
+.env
+.env.*
+!.env.example
+token
+.uncheval-premiere-mcp/
+.claude/
+.mcp.json
+
+# Written by tests/verify_premiere.py; holds project and file names
+verify_*.json
+*.log
+*.jsonl
+logs/
+
+# Premiere projects, previews and the packaged panel
+*.prproj
+Adobe Premiere Pro */
+*.ccx
+*.cfa
+*.pek
+*.xmp
+
+# Media
+*.mp4
+*.mov
+*.mxf
+*.m4v
+*.avi
+*.mts
+*.r3d
+*.braw
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.aif
+*.aiff
+
+# Operating system
+.DS_Store
+Thumbs.db

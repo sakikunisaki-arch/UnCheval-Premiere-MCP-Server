@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <title>UnCheval Premiere MCP</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <div id="state" class="state off">未接続</div>
+    <div id="hint" class="hint"></div>
+
+    <label for="port">ポート</label>
+    <input id="port" type="text" placeholder="47653">
+    <label for="token">トークン</label>
+    <input id="token" type="password" placeholder="サーバー側に表示された文字列">
+
+    <div class="buttons">
+      <button id="save">保存して接続</button>
+      <button id="reconnect">再接続</button>
+    </div>
+
+    <div class="caption">記録（エラー内容はここに出ます）</div>
+    <textarea id="log" readonly></textarea>
+    <script src="index.js"></script>
+  </body>
+</html>

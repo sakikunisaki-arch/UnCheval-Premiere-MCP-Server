@@ -1,0 +1,22 @@
+[project]
+name = "uncheval-premiere-mcp-server"
+version = "0.1.0"
+description = "Local MCP server and UXP panel that place an UnCheval cut list on a new Adobe Premiere sequence and read it back (proof of concept)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "mcp>=2.0.0",
+    "websockets>=17.0",
+]
+
+[project.scripts]
+uncheval-premiere-mcp-server = "uncheval_premiere_mcp_server.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/uncheval_premiere_mcp_server"]
