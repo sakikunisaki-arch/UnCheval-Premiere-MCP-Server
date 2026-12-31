@@ -81,6 +81,11 @@ function createHost(ppro) {
     return marks;
   }
 
+  /** How long the whole source is, whatever its In/Out points. */
+  async function duration(clip) {
+    return ticks(await (await clip.getMedia()).duration);
+  }
+
   async function describeMedia(entry, budget) {
     const missing = {};
     const attempt = async (field, read) => {
@@ -129,8 +134,12 @@ function createHost(ppro) {
     return { project: { id: idOf(project.guid), name: project.name }, total, media };
   }
 
-  /** All clips, ordered by track and position. `item` is only valid until the next change. */
-  async function clips(sequence) {
+  /**
+   * The clips, ordered by track and position. `item` is only valid until the next change.
+   * `skip` says how many clips at the start of a track ("video0", "audio1") are counted but not read. Premiere 26.5.4
+   * returned the clips of a track in the order of time. With `brief`, the name and the source are left out.
+   */
+  async function clips(sequence, { skip = new Map(), brief = false } = {}) {
     const found = [];
     const type = ppro.Constants.TrackItemType.CLIP;
     for (const kind of ["video", "audio"]) {
@@ -138,14 +147,19 @@ function createHost(ppro) {
       const count = await (video ? sequence.getVideoTrackCount() : sequence.getAudioTrackCount());
       for (let track = 0; track < count; track += 1) {
         const owner = await (video ? sequence.getVideoTrack(track) : sequence.getAudioTrack(track));
-        for (const item of await owner.getTrackItems(type, false)) {
-          const source = await item.getProjectItem();
+        const items = [...(await owner.getTrackItems(type, false))];
+        const known = skip.get(kind + track) || 0;
+        if (items.length < known) {
+          throw new StepError("clips_lost",
+            `配置済みのカットが ${known} 個から ${items.length} 個に減りました（${video ? "V" : "A"}${track + 1}）。`);
+        }
+        for (const item of items.slice(known)) {
+          const source = brief ? null : await item.getProjectItem();
           found.push({
             item,
             kind,
             track,
-            name: await item.getName(),
-            media_id: source ? itemId(source) : null,
+            ...(brief ? {} : { name: await item.getName(), media_id: source ? itemId(source) : null }),
             start: ticks(await item.getStartTime()),
             end: ticks(await item.getEndTime()),
             in: ticks(await item.getInPoint()),
@@ -158,7 +172,7 @@ function createHost(ppro) {
     return found;
   }
 
-  const plainClip = ({ item, ...clip }) => ({
+  const plainClip = ({ item, entry, ...clip }) => ({
     ...clip,
     start: String(clip.start),
     end: String(clip.end),
@@ -244,7 +258,7 @@ function createHost(ppro) {
   }
 
   return {
-    activeProject, allMedia, assertStillActive, clips, describeSequence, idOf, listMedia, markers,
+    activeProject, allMedia, assertStillActive, clips, describeSequence, duration, idOf, listMedia, markers,
     plainClip, readSequence, sameText, sourceMarks, status,
   };
 }

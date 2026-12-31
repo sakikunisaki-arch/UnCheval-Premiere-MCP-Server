@@ -22,7 +22,7 @@ function createLedger(storage) {
   }
 
   return {
-    /** null, or the record with state "running", "interrupted", "done" or "failed". */
+    /** null, or the record with state "running", "interrupted", "done", "failed" or "uncertain". */
     find(requestId) {
       const record = all().find((other) => other.request_id === requestId);
       if (!record) return null;
@@ -38,14 +38,21 @@ function createLedger(storage) {
       const record = all().find((other) => other.request_id === requestId);
       if (record) put({ ...record, ...fields });
     },
+    /** If it cannot be written, the record stays as "running" and is read as "interrupted" from then on. */
     finish(requestId, state, outcome) {
-      this.update(requestId, { state, outcome });
-      running.delete(requestId);
+      try {
+        this.update(requestId, { state, outcome });
+      } finally {
+        running.delete(requestId);
+      }
     },
     /** Nothing was changed, so the same request_id may be used again. */
     forget(requestId) {
-      storage.setItem(KEY, JSON.stringify(all().filter((other) => other.request_id !== requestId)));
-      running.delete(requestId);
+      try {
+        storage.setItem(KEY, JSON.stringify(all().filter((other) => other.request_id !== requestId)));
+      } finally {
+        running.delete(requestId);
+      }
     },
     get busyWith() {
       return running.size ? [...running][0] : null;

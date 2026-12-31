@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A local MCP server and a UXP plugin that put a cut list made by the UnCheval editing app on a **new** Adobe Premiere sequence, and read it back to check it.
 
-It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The state after saving and reopening was checked by hand only. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
+It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The sequence of the fixed test was still the same after saving and reopening the project. **With 0.1.1 and 0.1.2, Premiere crashed with 100 cuts.** The current 0.1.3 places the cuts in a new way, and the fixed test, 50 cuts and 100 cuts passed. 100 cuts were tried only twice, so it is not certain that the crash is gone: always save the project before placing cuts. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
 
 This is an independent project. It is not made, endorsed or supported by Adobe. Adobe Premiere is a trademark of Adobe.
 
@@ -31,7 +31,7 @@ UXP cannot listen for connections, so the panel calls the server. The server lis
    uv run python -m uncheval_premiere_mcp_server --check
    ```
 
-Windows works the same way, but has not been checked with a real Premiere yet.
+Windows works the same way, but has not been checked with a real Premiere yet. Step 13 of the [instructions](docs/実機確認手順書.md) (Japanese) goes from getting the files to adding the server to Claude Code.
 
 ## Tools
 
@@ -47,8 +47,10 @@ Rules of `premiere_build_sequence`:
 - A cut is given in source frames counted from 0: `in_frame` is included, `out_frame` is not. Cuts are placed one after the other without gaps.
 - Nothing is created if the name is taken. Existing sequences and the In/Out points of the source are never changed.
 - `request_id` is required. Sending the same one again returns the first outcome; it never builds twice.
-- If the connection breaks, the answer has `uncertain: true`. Read the sequence, or send the same `request_id` again.
+- **This protection remembers only the last 50 builds.** The panel stores them, and the 51st drops the oldest one. The server also remembers the IDs it has sent, but only while it is running. An ID that neither of them remembers counts as a new request (which is still refused if a sequence of that name is there).
+- If the connection breaks, or if it cannot be confirmed whether the sequence was created, the answer has `uncertain: true`. Read the sequence, or send the same `request_id` again.
 - If it fails halfway, `remains` says what is left in the project. Nothing is deleted automatically.
+- If the file says that it has audio and no audio clip was placed, the build fails. If there is no information about audio and none was placed, `unconfirmed` says 「音声は未確認」 (audio not confirmed).
 - All media of one sequence must have the same frame rate in this version.
 
 There is no switch for write access like the `RESOLVE_MCP_ALLOW_WRITE` of the sibling server. The only thing this server writes is a new sequence.
@@ -86,18 +88,21 @@ Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity
 | `sequence_exists` | Use another sequence name. Existing sequences are never overwritten |
 | `uncertain: true` | Do not start a new build. Read the sequence, or send the same `request_id` again |
 | `not_applied` | Premiere did not carry out a step. `remains` says what is left |
+| `creation_unknown`, `previously_uncertain` | It is not known whether the sequence was created. Look for its name in Premiere, delete it if it is not wanted, then use a new `request_id` |
+| `audio_missing` | Audio that should be there was not placed. Check the audio of the source, and the sequence in `remains` |
+| 「音声は未確認」 in `unconfirmed` | It could not be read whether the source has audio, and no audio clip was placed. Check the source yourself |
 
 ## Automated tests
 
-There are 74 tests: 50 in Python and 24 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
+There are 123 tests: 70 in Python and 53 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
 
-The 50 Python tests:
+The 70 Python tests:
 
 ```bash
 uv run python -m unittest discover -s tests
 ```
 
-The 24 panel tests:
+The 53 panel tests:
 
 ```bash
 node --test "tests/plugin/*.test.js"

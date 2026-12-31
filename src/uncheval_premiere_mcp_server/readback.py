@@ -203,9 +203,12 @@ def differences(plan: Plan, answer: dict[str, Any]) -> list[str]:
         for i, clip in mine:
             matched.add(i)
             found += _clip_differences(f"{label} audio A{clip['track'] + 1}", clip, want, placed.cut, AUDIO_SLACK)
-        # The number of audio clips a source brings is not known beforehand, but it cannot vary between its cuts.
+        # How many audio clips a source brings is not known beforehand, but it cannot vary between its cuts, and it
+        # cannot be none if the file says that it has audio.
         first = audio_per_media.setdefault(placed.cut.media_id, len(mine))
-        if first != len(mine):
+        if not mine and placed.cut.media_id in plan.with_audio:
+            found.append(f"{label}: the source has audio, but no audio clip was placed")
+        elif first != len(mine):
             found.append(f"{label}: expected {first} audio clips like the first cut of this source, found {len(mine)}")
     if len(matched) != len(audio):
         found.append(f"audio clips that belong to no cut: {len(audio) - len(matched)}")
@@ -219,6 +222,16 @@ def differences(plan: Plan, answer: dict[str, Any]) -> list[str]:
     if want_markers != have_markers:
         found.append(f"markers: expected {want_markers}, found {have_markers}")
     return found
+
+
+def unconfirmed(plan: Plan, answer: dict[str, Any]) -> list[str]:
+    """What the comparison could not tell: a source without audio clips, and no word on whether it has audio."""
+    heard = {clip["media_id"] for clip in answer["sequence"]["clips"] if clip["kind"] == "audio"}
+    return [
+        f"音声は未確認: 素材「{name}」は音声の有無が{UNAVAILABLE}で、音声クリップは 0 本でした。"
+        for media_id, name in plan.media_names.items()
+        if media_id not in heard and media_id not in plan.with_audio
+    ]
 
 
 def _text(value: str) -> str:

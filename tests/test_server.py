@@ -5,16 +5,23 @@ import functools
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
+import tomllib
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from mcp import Client, ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests.helpers import TOKEN, free_port, panel, settings
+from tests.test_media_info import XMP
+from uncheval_premiere_mcp_server import __version__
 from uncheval_premiere_mcp_server.bridge import Bridge
-from uncheval_premiere_mcp_server.server import create_server
+from uncheval_premiere_mcp_server.plan import Cut, fingerprint
+from uncheval_premiere_mcp_server.server import Tools, create_server
 
 FRAME = 8475667200
 CUTS = [
@@ -277,6 +284,206 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(answer["remains"]["contents"]["clips"]), 6)
             self.assertTrue((await self.call("premiere_build_sequence", REQUEST))["replayed"])
         self.assertEqual(self.calls.count("build"), 1)
+
+    @with_client
+    async def test_an_uncertain_creation_is_not_built_again(self) -> None:
+        error = {"code": "creation_unknown", "message": "不明", "details": {"uncertain": True}}
+        self.answers["build"] = {"error": error}
+        self.answers["read_sequence"] = {"error": {"code": "sequence_not_found", "message": "ない", "details": {}}}
+        async with self.panel():
+            first = await self.call("premiere_build_sequence", REQUEST)
+            # Even when the panel has lost its record, this server still knows that something may be there.
+            again = await self.call("premiere_build_sequence", REQUEST)
+        self.assertEqual(self.calls.count("build"), 1)
+        self.assertEqual((first["ok"], first["uncertain"], first["code"]), (False, True, "creation_unknown"))
+        self.assertIn("hint", first)
+        self.assertEqual((again["ok"], again["uncertain"], again["replayed"]), (False, True, True))
+        for answer in (first, again):
+            self.assertNotIn("changed", answer)
+
+    def assert_not_built_again(self, answer) -> None:
+        self.assertEqual(self.calls.count("build"), 1)
+        self.assertEqual(
+            (answer["ok"], answer.get("uncertain"), answer.get("code")), (False, True, "previously_uncertain"), answer
+        )
+        self.assertNotIn("changed", answer)
+
+    @with_client
+    async def test_a_lost_connection_and_a_lost_record_do_not_build_again(self) -> None:
+        async def vanish(socket, _params):
+            await socket.close()
+
+        self.answers["build"] = vanish
+        async with self.panel():
+            self.assertEqual((await self.call("premiere_build_sequence", REQUEST))["code"], "connection_lost")
+        self.answers["build"] = {"sequence_id": "s1"}
+        async with self.panel():  # The panel is back, but knows nothing about the request.
+            self.assert_not_built_again(await self.call("premiere_build_sequence", REQUEST))
+
+    @with_client
+    async def test_a_timeout_and_a_lost_record_do_not_build_again(self) -> None:
+        async def silence(_socket, _params):
+            return None
+
+        self.answers["build"] = silence
+        async with self.panel():
+            with mock.patch("uncheval_premiere_mcp_server.server.BUILD_REPLY_TIMEOUT", 0.1):
+                self.assertEqual((await self.call("premiere_build_sequence", REQUEST))["code"], "reply_timeout")
+            self.answers["build"] = {"sequence_id": "s1"}
+            self.assert_not_built_again(await self.call("premiere_build_sequence", REQUEST))
+
+    async def start_build(self, tools: Tools) -> asyncio.Task:
+        return asyncio.create_task(tools.premiere_build_sequence("r-1", "固定テスト", [Cut(**cut) for cut in CUTS]))
+
+    async def test_a_cancelled_call_and_a_lost_record_do_not_build_again(self) -> None:
+        begun = asyncio.Event()
+
+        async def begin(_socket, _params):
+            begun.set()
+
+        self.answers["build"] = begin
+        bridge = Bridge(self.settings, reply_timeout=1.0, connect_grace=0)
+        tools = Tools(bridge)
+        try:
+            await bridge.listen()
+            async with self.panel():
+                task = await self.start_build(tools)
+                await asyncio.wait_for(begun.wait(), 5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.answers["build"] = {"sequence_id": "s1"}
+                self.assert_not_built_again(await (await self.start_build(tools)))
+        finally:
+            await bridge.close()
+
+    async def test_an_id_stays_free_when_the_build_was_never_sent(self) -> None:
+        """Another request is in front of the build. The call is cancelled, or the panel leaves, before its turn."""
+        for reason in ("cancelled", "panel gone"):
+            with self.subTest(reason):
+                self.calls.clear()
+                bridge = Bridge(self.settings, reply_timeout=5.0, connect_grace=0)
+                tools = Tools(bridge)
+                in_front, go_on = asyncio.Event(), asyncio.Event()
+                others = []
+
+                async def media(_socket, _params, bridge=bridge, others=others):
+                    others.append(asyncio.create_task(bridge.request("status")))
+                    await asyncio.sleep(0)  # It waits for its turn now, and so the build has to wait for it.
+                    return media_answer()
+
+                async def status(socket, _params, in_front=in_front, go_on=go_on, reason=reason):
+                    in_front.set()
+                    await go_on.wait()
+                    if reason == "panel gone":
+                        await socket.close()
+                        return None
+                    return {"project": None, "sequence": None}
+
+                self.answers |= {"list_media": media, "status": status}
+                try:
+                    await bridge.listen()
+                    async with self.panel():
+                        task = await self.start_build(tools)
+                        await asyncio.wait_for(in_front.wait(), 5)
+                        await asyncio.sleep(0.05)
+                        if reason == "cancelled":
+                            task.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await task
+                            go_on.set()
+                        else:
+                            go_on.set()
+                            answer = await task
+                            self.assertEqual((answer["ok"], answer["changed"]), (False, False), answer)
+                        await asyncio.gather(*others, return_exceptions=True)
+                    self.assertEqual(self.calls.count("build"), 0)
+                    self.answers |= {"list_media": media_answer(), "status": {"project": None, "sequence": None}}
+                    async with self.panel():
+                        self.assertTrue((await (await self.start_build(tools)))["ok"])
+                    self.assertEqual(self.calls.count("build"), 1)
+                finally:
+                    await bridge.close()
+
+    @with_client
+    async def test_a_build_that_could_not_be_read_back_is_not_built_again(self) -> None:
+        self.answers["read_sequence"] = {"error": {"code": "unexpected", "message": "読めない", "details": {}}}
+        async with self.panel():
+            self.assertTrue((await self.call("premiere_build_sequence", REQUEST))["uncertain"])
+            self.answers["read_sequence"] = sequence_answer()
+            again = await self.call("premiere_build_sequence", REQUEST)  # The panel has no record any more.
+        self.assertEqual(self.calls.count("build"), 1)
+        self.assertTrue(again["ok"] and again["replayed"] and again["verified"], again)
+
+    @with_client
+    async def test_a_record_without_a_sequence_is_uncertain_and_looked_up_by_name(self) -> None:
+        asked = []
+
+        async def read(_socket, params):
+            asked.append(params)
+            return sequence_answer()
+
+        cuts = [Cut(**cut) for cut in CUTS]
+        record = {"fingerprint": fingerprint("固定テスト", cuts, None), "sequence_name": "固定テスト"}
+        self.answers["read_sequence"] = read
+        async with self.panel():
+            for index, state in enumerate(("uncertain", "interrupted", "failed")):
+                with self.subTest(state):
+                    self.answers["find_build"] = {"record": record | {"state": state}}
+                    answer = await self.call("premiere_build_sequence", REQUEST | {"request_id": f"u-{index}"})
+                    self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+                    self.assertEqual(answer["code"], f"previously_{state}")
+                    self.assertNotIn("changed", answer)
+                    self.assertEqual(answer["remains"]["contents"]["total_frames"], 180)
+                    self.assertTrue(answer["remains"]["found_by_name"])
+        self.assertEqual(asked, [{"name": "固定テスト", "id": None}] * 3)
+        self.assertNotIn("build", self.calls)
+
+    @with_client
+    async def test_missing_audio_is_a_failure_when_the_source_has_audio(self) -> None:
+        def silent(sequence):
+            sequence["clips"] = [clip for clip in sequence["clips"] if clip["kind"] == "video"]
+
+        self.answers["read_sequence"] = sequence_answer(silent)
+        self.answers["list_media"] = media_answer(xmp=XMP)
+        async with self.panel():
+            answer = await self.call("premiere_build_sequence", REQUEST)
+        self.assertEqual((answer["ok"], answer["verified"]), (False, False))
+        self.assertEqual(len([line for line in answer["differences"] if "has audio" in line]), 3, answer)
+
+    @with_client
+    async def test_no_audio_and_no_knowledge_about_it_is_said_to_be_unconfirmed(self) -> None:
+        def silent(sequence):
+            sequence["clips"] = [clip for clip in sequence["clips"] if clip["kind"] == "video"]
+
+        without = re.sub(r'xmpDM:audio\w+="[^"]*"', "", XMP)
+        async with self.panel():
+            for index, xmp in enumerate((None, without)):
+                self.answers["read_sequence"] = sequence_answer(silent)
+                self.answers["list_media"] = media_answer(xmp=xmp)
+                request = REQUEST | {"request_id": f"a-{index}"}
+                answer = await self.call("premiere_build_sequence", request)
+                self.assertTrue(answer["ok"], answer)
+                self.assertIn("音声は未確認", answer["unconfirmed"][0])
+                self.assertIn("a.mov", answer["unconfirmed"][0])
+                again = await self.call("premiere_build_sequence", request)
+                self.assertEqual(again["unconfirmed"], answer["unconfirmed"])
+            self.answers["read_sequence"] = sequence_answer()
+            self.assertNotIn("unconfirmed", await self.call("premiere_build_sequence", REQUEST))
+
+
+class VersionTests(unittest.TestCase):
+    def test_all_parts_have_the_same_version(self) -> None:
+        root = Path(__file__).parents[1]
+        lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+        found = {
+            "manifest.json": json.loads((root / "plugin/manifest.json").read_text(encoding="utf-8"))["version"],
+            "pyproject.toml": tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+                "version"
+            ],
+            "uv.lock": next(p["version"] for p in lock["package"] if p["name"] == "uncheval-premiere-mcp-server"),
+        }
+        self.assertEqual(found, dict.fromkeys(found, __version__))
 
 
 class StdioTests(unittest.IsolatedAsyncioTestCase):

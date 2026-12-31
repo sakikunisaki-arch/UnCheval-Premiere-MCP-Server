@@ -263,9 +263,17 @@ class Bridge:
     # ------------------------------------------------------------------ requests
 
     async def request(
-        self, method: str, params: dict[str, Any] | None = None, *, reply_timeout: float | None = None
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        reply_timeout: float | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Ask the panel for something. Requests run one after the other."""
+        """Ask the panel for something. Requests run one after the other.
+
+        before_send is called when the request is about to leave. If it was not called, the panel never got it.
+        """
         await self.listen()
         async with self._one_at_a_time:
             await self._wait_for_panel()
@@ -279,6 +287,8 @@ class Bridge:
             queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             panel.waiting[request_id] = queue
             try:
+                if before_send:
+                    before_send()
                 try:
                     await panel.send({"type": "request", "id": request_id, "method": method, "params": params or {}})
                 except ConnectionClosed as exc:

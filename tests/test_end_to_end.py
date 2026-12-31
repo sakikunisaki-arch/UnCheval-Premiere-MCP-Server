@@ -17,6 +17,7 @@ from pathlib import Path
 from mcp import Client
 
 from tests.helpers import TOKEN, settings
+from uncheval_premiere_mcp_server import __version__
 from uncheval_premiere_mcp_server.bridge import Bridge
 from uncheval_premiere_mcp_server.comm_check import check
 from uncheval_premiere_mcp_server.server import create_server
@@ -48,13 +49,18 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         await self.stop_panel()
         logging.disable(logging.NOTSET)
 
-    async def start_panel(self, cut_at: int = 0, token: str = TOKEN) -> None:
+    async def start_panel(
+        self, cut_at: int = 0, token: str = TOKEN, scene: str = "", switch_at: int = 0, version: str = ""
+    ) -> None:
         self.panel = await asyncio.create_subprocess_exec(
             NODE,
             str(RUNNER),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            env=os.environ | {"PANEL_PORT": str(self.settings.port), "PANEL_TOKEN": token, "PANEL_CUT_AT": str(cut_at)},
+            env=os.environ
+            | {"PANEL_PORT": str(self.settings.port), "PANEL_TOKEN": token}
+            | {"PANEL_CUT_AT": str(cut_at), "PANEL_SCENE": scene, "PANEL_SWITCH_AT": str(switch_at)}
+            | {"PANEL_VERSION": version},
         )
 
     async def stop_panel(self) -> str:
@@ -114,27 +120,136 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((taken["ok"], taken["code"], taken["changed"]), (False, "sequence_exists", False))
         self.assertEqual(await self.sequences_created(), 1)
 
+    async def test_two_sources_with_different_audio(self) -> None:
+        cuts = [
+            {"media_id": f"source-{source}", "in_frame": start, "out_frame": end}
+            for source, start, end in ((1, 100, 160), (2, 300, 390), (1, 120, 150), (2, 10, 30))
+        ]
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel(scene="two-sources")
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+            built = (await client.call_tool("premiere_build_sequence", REQUEST | {"cuts": cuts})).structured_content
+            self.assertTrue(built["ok"], built)
+            self.assertEqual((built["sequence"]["video_clips"], built["sequence"]["audio_clips"]), (4, 6))
+            read = (await client.call_tool("premiere_read_sequence", {})).structured_content
+        for track, starts in (("V1", [0, 60, 150, 180]), ("A1", [0, 60, 150, 180]), ("A2", [0, 150])):
+            self.assertEqual([c["start_frame"] for c in read["clips"] if c["track"] == track], starts, track)
+
+    async def test_damage_to_a_finished_cut_is_found_at_the_end(self) -> None:
+        """The panel does not look at finished cuts again, so this has to come out in the last comparison."""
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel(scene="damaged")
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+            answer = (await client.call_tool("premiere_build_sequence", REQUEST)).structured_content
+        self.assertEqual((answer["ok"], answer.get("verified"), answer["changed"]), (False, False, True), answer)
+        self.assertTrue(any(line.startswith("cut 1 ") for line in answer["differences"]), answer["differences"])
+
+    async def test_a_creation_nobody_can_confirm_is_not_repeated(self) -> None:
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel(scene="creation-unknown")
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+            answers = [
+                (await client.call_tool("premiere_build_sequence", REQUEST)).structured_content for _ in range(2)
+            ]
+        async with Client(create_server(Bridge(self.settings))) as client:  # A server that knows nothing about it.
+            answers.append((await client.call_tool("premiere_build_sequence", REQUEST)).structured_content)
+        for answer in answers:
+            self.assertEqual((answer["ok"], answer.get("uncertain"), "changed" in answer), (False, True, False), answer)
+        self.assertEqual(await self.sequences_created(), 1)
+
+    async def run_script(self, folder: str, *arguments: str, typed: str = "") -> tuple[int | None, str]:
+        """The script for the real host. A copy is run, because it writes its files into its own project."""
+        script = Path(folder) / "tests" / "verify_premiere.py"
+        script.parent.mkdir(exist_ok=True)
+        shutil.copy(Path(__file__).parent / "verify_premiere.py", script)
+        environment = {"PREMIERE_MCP_PORT": str(self.settings.port), "PREMIERE_MCP_TOKEN": TOKEN}
+        environment["VERIFY_WATCH_SECONDS"] = "0.2"
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(script),
+            *arguments,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=os.environ | environment | {"PYTHONIOENCODING": "utf-8"},
+        )
+        output, _ = await asyncio.wait_for(process.communicate(typed.encode()), 60)
+        return process.returncode, output.decode()
+
     async def test_the_script_for_the_real_check(self) -> None:
-        """Only that the script itself works. A copy is run, because it writes its files into its own project."""
-        await self.start_panel()
+        """Only that the script itself works."""
+        await self.start_panel(scene="existing")
         with tempfile.TemporaryDirectory() as folder:
-            script = Path(folder) / "tests" / "verify_premiere.py"
-            script.parent.mkdir()
-            shutil.copy(Path(__file__).parent / "verify_premiere.py", script)
-            environment = {"PREMIERE_MCP_PORT": str(self.settings.port), "PREMIERE_MCP_TOKEN": TOKEN}
-            for step, checks in (("build", 11), ("reopen", 10)):
-                process = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    str(script),
-                    step,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=os.environ | environment | {"PYTHONIOENCODING": "utf-8"},
-                )
-                output = (await asyncio.wait_for(process.communicate(), 60))[0].decode()
-                self.assertEqual(process.returncode, 0, output)
-                self.assertEqual((output.count("[合格]"), output.count("[不合格]")), (checks, 0), output)
+            for step, checks in (("build", 13), ("reopen", 10)):
+                code, output = await self.run_script(folder, step)
+                self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
+                self.assertIn("すべて合格", output)
+                self.assertIn(f"パネルの版: {__version__} / サーバーの版: {__version__}", output)
+
+    async def test_the_script_does_not_say_that_all_is_well_when_something_is_open(self) -> None:
+        for arguments, scene, typed, mark in (
+            (("two",), "silent-source", "1\n2\n", "[未確認]"),
+            (("build",), "", "", "[未検証]"),  # No sequence was open, so it cannot be seen whether one changes.
+        ):
+            with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
+                await self.start_panel(scene=scene)
+                code, output = await self.run_script(folder, *arguments, typed=typed)
+                await self.stop_panel()
+                self.assertEqual((code, output.count(mark), output.count("[不合格]")), (1, 1, 0), output)
+                self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_calls_a_check_that_never_began_untested(self) -> None:
+        for step in ("cutoff", "switch"):
+            with self.subTest(step), tempfile.TemporaryDirectory() as folder:
+                await self.start_panel(scene="refused")
+                code, output = await self.run_script(folder, step)
+                self.assertEqual(await self.sequences_created(), 0)
+                self.assertEqual((code, output.count("[未検証]"), output.count("[不合格]")), (1, 1, 0), output)
+                self.assertIn("list failed", output)
+                self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_stops_when_the_panel_has_another_version(self) -> None:
+        await self.start_panel(version="0.0.9")
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "build")
+        self.assertEqual(await self.sequences_created(), 0, output)
+        self.assertEqual((code, output.count("合格]")), (1, 0), output)
+        self.assertIn(f"パネルの版: 0.0.9 / サーバーの版: {__version__}", output)
+        self.assertIn("中止", output)
+
+    async def test_the_script_notices_when_premiere_goes_away_after_the_build(self) -> None:
+        await self.start_panel(scene="dies")
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "many", "5")
+        self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (1, 2, 1), output)
+        self.assertIn("[不合格] 終わった後も Premiere が動いている", output)
+        self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_notices_when_a_build_that_was_cut_off_is_forgotten(self) -> None:
+        await self.start_panel(scene="forgets")
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "cutoff")
+        self.assertEqual(await self.sequences_created(), 1, output)
+        self.assertEqual(code, 1, output)
+        self.assertIn("[不合格] 同じ request_id の再送で、最初の結果が返る", output)
+        self.assertIn("[不合格] サーバーを起動し直した後の再送でも、最初の結果が返る", output)
+        self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_for_the_other_real_checks(self) -> None:
+        for arguments, panel, typed, checks in (
+            (("two",), {"scene": "two-sources"}, "2\n1\n", 5),
+            (("many", "50"), {}, "", 3),
+            (("cutoff",), {"scene": "slow"}, "", 5),
+            (("switch",), {"switch_at": 30}, "", 4),
+        ):
+            with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
+                await self.start_panel(**panel)
+                code, output = await self.run_script(folder, *arguments, typed=typed)
+                self.assertEqual(await self.sequences_created(), 1, output)
+                self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
 
     async def test_connection_lost_in_the_middle_of_a_build(self) -> None:
         bridge = Bridge(self.settings)

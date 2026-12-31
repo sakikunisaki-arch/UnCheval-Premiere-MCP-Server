@@ -2,13 +2,23 @@
 //
 // Order of work, and why:
 //  * createSequenceFromMedia starts with the whole source on the timeline, so that clip is removed first.
-//  * Cuts go in from first to last. An overwrite puts down the whole source, which may be hours long, and wipes
-//    out everything after its start. At that moment nothing is there yet: finished cuts all end before it.
+//  * Premiere can crash when it has to hand over every clip again after every change (docs/API確認.md). So the cuts
+//    are worked on together: put down all, set all In points, move all, and so on, with one reading after each step.
+//    The number of clips handed over then grows with the number of cuts, and not with its square.
+//  * Every cut is first put down in a slot of its own, behind the place where the finished program will end. The slot
+//    is wide enough for all that happens to the clip there. Then the clips move forward into empty space. So no clip
+//    ever comes to lie on another one, in whatever order Premiere carries out the actions of one transaction.
+//  * An overwrite puts down the whole source, which may be hours long, and wipes out everything under it. The slots are
+//    filled from first to last, and shorter sources come before longer ones. So each clip takes away the surplus of the
+//    ones before it completely. Behind a shorter one, a piece of a longer one would be left over.
+//  * A sequence cannot be longer than 24 hours. If the slots need too much room, there is more than one batch.
 //  * The source's own In/Out points are never set. Each placed clip is trimmed on the timeline instead.
 //    Setting a clip's In point moves its start on some versions and not on others, so the distance to move
-//    back is worked out from the position that is read back, not assumed.
+//    is worked out from the position that is read back, not assumed.
 //  * Premiere can answer "true" without having done anything. Every step is read back before the next one, and
 //    a step that did not take effect stops the build. Nothing else is tried in its place.
+//  * Finished batches are counted, but not read again. The server compares everything once at the end, after a moment
+//    of rest.
 "use strict";
 
 const { StepError } = require("./errors.js");
@@ -16,26 +26,30 @@ const { StepError } = require("./errors.js");
 // Audio can only be cut between samples, so it may lie up to one sample (at 32 kHz) beside the video frame.
 const AUDIO_SLACK = 254016000000n / 32000n;
 
-const plural = (list) => list.map((clip) => `${clip.kind === "video" ? "V" : "A"}${clip.track + 1}`).join(",");
+const SECOND = 254016000000n;
+// How much of the timeline the slots of one batch may take. Users report that Premiere stops at 24 hours.
+const ROOM = 8n * 3600n * SECOND;
+
+const MOVE = "位置を合わせる";
+
+const lane = (clip) => clip.kind + clip.track;
+const trackName = (clip) => `${clip.kind === "video" ? "V" : "A"}${clip.track + 1}`;
+const plural = (list) => list.map(trackName).join(",");
+const inTime = (a, b) => (a.start < b.start ? -1 : Number(a.start > b.start));
+const numberOf = (entry) => `カット ${entry.cut.index + 1}`;
 
 function createBuilder(ppro, host, ledger, options = {}) {
   const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const tries = options.tries || 20;
   const pause = options.pause || 100;
+  const quiet = options.quiet || 500;
+  const roomOfBatch = options.room || ROOM;
 
   const time = (ticks) => ppro.TickTime.createWithTicks(String(ticks));
   const near = (clip, a, b) => {
     const gap = a > b ? a - b : b - a;
     return clip.kind === "video" ? gap === 0n : gap <= AUDIO_SLACK;
   };
-  const inOrder = (clips) => [...clips].sort((a, b) =>
-    a.kind.localeCompare(b.kind) || a.track - b.track || (a.start < b.start ? -1 : Number(a.start > b.start)));
-  /** The same clips in the same places. Audio may differ by the one sample that a cut beside it can take. */
-  const sameClips = (before, after) => before.length === after.length && inOrder(before).every((clip, index) => {
-    const other = inOrder(after)[index];
-    return ["kind", "track", "media_id", "disabled"].every((key) => clip[key] === other[key])
-      && ["start", "end", "in", "out"].every((key) => near(clip, clip[key], other[key]));
-  });
 
   /** One undo step. Actions are created inside the lock, which 26.3 and later insist on. */
   async function change(run, label, addActions) {
@@ -62,17 +76,17 @@ function createBuilder(ppro, host, ledger, options = {}) {
     if (result === false) throw new StepError("action_failed", `Premiere が操作に失敗しました（${label}）。`);
   }
 
-  /** Read until `check` returns no problem. Only reads are repeated, never the change itself. */
-  async function settle(run, label, check) {
+  /** Read what is new since the last finished batch, until `check` returns no problem. Only reads are repeated. */
+  async function settle(run, label, check, brief = false) {
     let problem;
     for (let attempt = 0; attempt < tries; attempt += 1) {
       if (attempt) await sleep(pause);
       try {
-        const clips = await host.clips(run.sequence);
+        const clips = await host.clips(run.sequence, { skip: run.finished, brief });
         problem = check(clips);
         if (!problem) return clips;
       } catch (error) {
-        problem = `読み戻せません: ${(error && error.message) || error}`;
+        problem = error instanceof StepError ? error.message : `読み戻せません: ${(error && error.message) || error}`;
       }
     }
     throw new StepError("not_applied", `Premiere は成功と答えましたが、結果が違います（${label}）。${problem}`);
@@ -107,93 +121,170 @@ function createBuilder(ppro, host, ledger, options = {}) {
     return first;
   }
 
-  async function placeCut(run, cut) {
-    const label = `カット ${cut.index + 1}`;
-    const [start, end, sourceIn, sourceOut] = [cut.start, cut.end, cut.in, cut.out].map(BigInt);
-    const step = async (name) => {
-      run.step = `${label}: ${name}`;
-      run.progress(run.step);
-    };
-    const isNew = (clip) => (clip.kind === "video" ? clip.start >= start : clip.start + AUDIO_SLACK >= start);
-    const finished = await host.clips(run.sequence);
+  /** The first few clips that are not as they should be, and what was read of the first one. */
+  function describeWrong(clips) {
+    const names = clips.slice(0, 3).map((clip) => `${numberOf(clip.entry)} の ${trackName(clip)}`).join("、");
+    const others = clips.length > 3 ? ` ほか ${clips.length - 3} 個` : "";
+    return `${names}${others}: ${JSON.stringify(host.plainClip(clips[0]))}`;
+  }
 
-    /** Finished cuts must be exactly as they were, and there must be one new clip on V1 and one per audio track. */
-    const layoutProblem = (clips) => {
-      if (!sameClips(finished, clips.filter((clip) => !isNew(clip)))) return "配置済みのカットが変わりました。";
-      const fresh = clips.filter(isNew);
-      const video = fresh.filter((clip) => clip.kind === "video");
-      if (video.length !== 1 || video[0].track !== 0) return `V1 に映像が 1 つだけ入るはずでした（実際: ${plural(fresh) || "なし"}）。`;
-      const tracks = fresh.filter((clip) => clip.kind === "audio").map((clip) => clip.track);
-      if (new Set(tracks).size !== tracks.length) return "同じ音声トラックに 2 つ以上入りました。";
-      if (fresh.some((clip) => clip.media_id !== cut.media_id)) return "違う素材が入りました。";
+  /** A source brings the same number of audio clips every time, and at least one if the file says it has audio. */
+  function checkAudio(run, label, mediaId, clips) {
+    const count = clips.filter((clip) => clip.kind === "audio").length;
+    if (!count && run.withAudio.has(mediaId)) {
+      throw new StepError("audio_missing", `${label}: 素材に音声の情報があるのに、音声クリップが 0 本でした。`);
+    }
+    const expected = run.audioCount.get(mediaId);
+    if (expected !== undefined && expected !== count) {
+      throw new StepError("audio_missing", `${label}: 音声が ${expected} 本入るはずが、${count} 本でした。`);
+    }
+    run.audioCount.set(mediaId, count);
+  }
+
+  /**
+   * Give every cut its slot. A source without In/Out points is put down from its beginning, so it needs the room from
+   * there to the end of the cut; its surplus is taken away by the next one. With In/Out points a clip may have to grow
+   * in both directions, by the whole length of the source at most, and nothing of it ever leaves the slot.
+   */
+  function makeBatches(run, cuts) {
+    const whole = (ticks) => ((ticks + run.frame - 1n) / run.frame) * run.frame;
+    const batches = [];
+    let used = 0n;
+    for (const cut of cuts) {
+      const [start, end, from, to] = [cut.start, cut.end, cut.in, cut.out].map(BigInt);
+      const { marked, length } = run.media.get(cut.media_id);
+      const before = marked ? whole(length + SECOND) : 0n;
+      const size = before + whole((marked ? length : to) + SECOND);
+      if (!batches.length || used + size > roomOfBatch) {
+        batches.push([]);
+        used = 0n;
+      }
+      batches[batches.length - 1].push({ cut, start, end, in: from, out: to, before, size, reach: marked ? 0n : length || 0n });
+      used += size;
+    }
+    for (const batch of batches) {
+      let slot = batch[batch.length - 1].end;
+      batch.sort((a, b) => (a.reach < b.reach ? -1 : Number(a.reach > b.reach)) || a.cut.index - b.cut.index);
+      for (const entry of batch) {
+        Object.assign(entry, { slot, at: slot + entry.before, slotEnd: slot + entry.size });
+        slot = entry.slotEnd;
+      }
+    }
+    return batches;
+  }
+
+  /** Which clip belongs to which cut, right after they were put down. Returns what is wrong, or null. */
+  function matchPlaced(batch, clips) {
+    const taken = new Set();
+    for (const clip of clips) {
+      const entry = batch.find((one) => near(clip, clip.start, one.at));
+      if (!entry) return `どのカットでもないクリップが ${trackName(clip)} にあります: ${JSON.stringify(host.plainClip(clip))}`;
+      if (clip.kind === "video" && clip.track !== 0) return `${numberOf(entry)} の映像が ${trackName(clip)} に入りました。`;
+      if (clip.media_id !== entry.cut.media_id) return `${numberOf(entry)} の ${trackName(clip)} に、違う素材が入りました。`;
+      const place = `${lane(clip)}/${entry.cut.index}`;
+      if (taken.has(place)) return `${numberOf(entry)} が ${trackName(clip)} に 2 つ以上入りました。`;
+      taken.add(place);
+      clip.entry = entry;
+    }
+    const lost = batch.find((entry) => !taken.has(`video0/${entry.cut.index}`));
+    return lost ? `${numberOf(lost)} の映像が V1 に入っていません。` : null;
+  }
+
+  const byLane = (clips) => {
+    const lanes = new Map();
+    for (const clip of [...clips].sort(inTime)) lanes.set(lane(clip), [...(lanes.get(lane(clip)) || []), clip]);
+    return lanes;
+  };
+
+  async function placeBatch(run, batch) {
+    const numbers = batch.map((entry) => entry.cut.index + 1).sort((a, b) => a - b);
+    const [first, last] = [numbers[0], numbers[numbers.length - 1]];
+    const label = first === last ? `カット ${first}` : `カット ${first}〜${last}`;
+    const step = (name) => {
+      run.step = name;
+      run.progress(name);
+    };
+    run.staged = true;
+    for (const entry of batch) {
+      step(`${numberOf(entry)}: 素材を置く`);
+      const editor = ppro.SequenceEditor.getEditor(run.sequence);
+      const { item } = run.media.get(entry.cut.media_id);
+      await change(run, run.step, (add) => add(editor.createOverwriteItemAction(item, time(entry.at), 0, 0)));
+    }
+    step(`${label}: 置いた結果の確認`);
+    let clips = await settle(run, run.step, (found) => matchPlaced(batch, found));
+    for (const entry of batch) {
+      checkAudio(run, numberOf(entry), entry.cut.media_id, clips.filter((clip) => clip.entry === entry));
+    }
+
+    // Wherever the In point moves the clip, it has to stay in its slot.
+    const cramped = clips.filter((clip) => {
+      const { slot, slotEnd, in: from, out: to } = clip.entry;
+      const zero = clip.start - clip.in; // Where the beginning of the source would lie.
+      const left = zero + from < clip.start ? zero + from : clip.start;
+      const right = zero + to > clip.start + to - from ? zero + to : clip.start + to - from;
+      return left < slot - AUDIO_SLACK || right > slotEnd + AUDIO_SLACK;
+    });
+    if (cramped.length) {
+      throw new StepError("no_room", `素材が予想と違う所から置かれたため、止めました（${label}）。${describeWrong(cramped)}`);
+    }
+
+    // Which clip belongs to which cut: in their slots the clips of a track keep their order. Once they have moved, the
+    // place itself tells.
+    const order = new Map([...byLane(clips)].map(([key, list]) => [key, list.map((clip) => clip.entry)]));
+    let moved = false;
+    const matchAgain = (found) => {
+      const lanes = byLane(found);
+      for (const key of new Set([...order.keys(), ...lanes.keys()])) {
+        const [entries, here] = [order.get(key) || [], lanes.get(key) || []];
+        const name = `${key.startsWith("video") ? "V" : "A"}${Number(key.slice(5)) + 1}`;
+        if (entries.length !== here.length) {
+          return `${name} のクリップが ${entries.length} 個から ${here.length} 個に変わりました。`;
+        }
+        for (const [index, entry] of entries.entries()) {
+          const clip = moved ? here.find((one) => near(one, one.start, entry.start)) : here[index];
+          if (!clip) return `${numberOf(entry)} の ${name} が、決めた位置にありません。`;
+          clip.entry = entry;
+        }
+      }
       return null;
     };
-    const settleNew = async (name, wrong) =>
-      (await settle(run, `${label}: ${name}`, (clips) => {
-        const layout = layoutProblem(clips);
-        if (layout) return layout;
-        const bad = clips.filter(isNew).filter(wrong);
-        return bad.length ? `${plural(bad)}: ${JSON.stringify(bad.map(host.plainClip))}` : null;
-      })).filter(isNew);
-
-    const adjust = async (name, clips, needs, makeAction, wrong) => {
-      const targets = clips.filter(needs);
-      if (!targets.length) return clips;
-      await step(name);
-      await change(run, `${label}: ${name}`, (add) => targets.forEach((clip) => add(makeAction(clip))));
-      return settleNew(name, wrong);
+    const read = (wrong) => settle(run, run.step, (found) => {
+      const problem = matchAgain(found);
+      const bad = problem ? [] : found.filter(wrong);
+      return problem || (bad.length ? describeWrong(bad) : null);
+    }, true);
+    const adjust = async (name, wrong, makeAction) => {
+      const targets = clips.filter(wrong).sort((a, b) => a.entry.cut.index - b.entry.cut.index); // Picture and sound together.
+      if (!targets.length) return;
+      step(`${label}: ${name}`);
+      await change(run, run.step, (add) => targets.forEach((clip) => add(makeAction(clip))));
+      moved = moved || name === MOVE;
+      clips = await read(wrong);
     };
 
-    await step("素材を置く");
-    const media = run.media.get(cut.media_id);
-    const editor = ppro.SequenceEditor.getEditor(run.sequence);
-    await change(run, `${label}: 素材を置く`, (add) =>
-      add(editor.createOverwriteItemAction(media.item, time(start), 0, 0)));
-    let clips = await settleNew("素材を置く", () => false);
-
-    const audioTracks = clips.filter((clip) => clip.kind === "audio").length;
-    const expected = run.audioCount.get(cut.media_id);
-    if (expected !== undefined && expected !== audioTracks) {
-      throw new StepError("audio_missing", `${label}: 音声が ${expected} 本入るはずが、${audioTracks} 本でした。`);
-    }
-    run.audioCount.set(cut.media_id, audioTracks);
-
-    // Only when the source's own In point lies behind the wanted one: make room, or extending the head to the left
-    // would run into the cut before.
-    const room = new Map(clips.map((clip) => [clip.kind + clip.track, clip.in > sourceIn ? clip.in - sourceIn : 0n]));
-    const before = new Map(clips.map((clip) => [clip.kind + clip.track, clip.start]));
-    clips = await adjust("位置を空ける", clips,
-      (clip) => clip.in > sourceIn && !near(clip, clip.in, sourceIn),
-      (clip) => clip.item.createMoveAction(time(clip.in - sourceIn)),
-      (clip) => clip.in > sourceIn && !near(clip, clip.in, sourceIn)
-        && !near(clip, clip.start, before.get(clip.kind + clip.track) + room.get(clip.kind + clip.track)));
-
     // In must stay before Out at every moment, so Out goes first when In would pass the present Out.
-    const setOut = (list, needs) => adjust("アウト点", list, needs,
-      (clip) => clip.item.createSetOutPointAction(time(sourceOut)),
-      (clip) => needs(clip));
-    clips = await setOut(clips, (clip) => clip.out <= sourceIn);
-    clips = await adjust("イン点", clips,
-      (clip) => !near(clip, clip.in, sourceIn),
-      (clip) => clip.item.createSetInPointAction(time(sourceIn)),
-      (clip) => !near(clip, clip.in, sourceIn));
-    clips = await setOut(clips, (clip) => !near(clip, clip.out, sourceOut));
+    const setOut = (clip) => clip.item.createSetOutPointAction(time(clip.entry.out));
+    await adjust("アウト点を先に延ばす", (clip) => clip.out <= clip.entry.in, setOut);
+    await adjust("イン点", (clip) => !near(clip, clip.in, clip.entry.in),
+      (clip) => clip.item.createSetInPointAction(time(clip.entry.in)));
+    await adjust("アウト点", (clip) => !near(clip, clip.out, clip.entry.out), setOut);
+    await adjust(MOVE, (clip) => !near(clip, clip.start, clip.entry.start),
+      (clip) => clip.item.createMoveAction(time(clip.entry.start - clip.start)));
+    await adjust("無効にする", (clip) => clip.entry.cut.disabled && !clip.disabled,
+      (clip) => clip.item.createSetDisabledAction(true));
 
-    const misplaced = (clip) => !near(clip, clip.start, start);
-    clips = await adjust("位置を合わせる", clips, misplaced,
-      (clip) => clip.item.createMoveAction(time(start - clip.start)), misplaced);
-
-    if (cut.disabled) {
-      clips = await adjust("無効にする", clips,
-        (clip) => !clip.disabled,
-        (clip) => clip.item.createSetDisabledAction(true),
-        (clip) => !clip.disabled);
+    // Nothing has changed since the last reading, so it is only repeated if something in it was not right yet.
+    const unfinished = (clip) => !near(clip, clip.start, clip.entry.start) || !near(clip, clip.end, clip.entry.end)
+      || !near(clip, clip.in, clip.entry.in) || !near(clip, clip.out, clip.entry.out)
+      || clip.disabled !== clip.entry.cut.disabled;
+    if (clips.some(unfinished)) {
+      step(`${label}: 確認`);
+      clips = await read(unfinished);
     }
-
-    await step("確認");
-    await settleNew("確認", (clip) => !near(clip, clip.start, start) || !near(clip, clip.end, end)
-      || !near(clip, clip.in, sourceIn) || !near(clip, clip.out, sourceOut) || clip.disabled !== cut.disabled);
-    run.completed.push(cut.index);
+    for (const [key, entries] of order) run.finished.set(key, (run.finished.get(key) || 0) + entries.length);
+    run.completed.push(...numbers.map((number) => number - 1));
+    run.staged = false;
   }
 
   async function addMarkers(run, cuts) {
@@ -222,12 +313,32 @@ function createBuilder(ppro, host, ledger, options = {}) {
     return marks;
   }
 
+  /** Whether each source has In/Out points, and how long it is. The length is not needed for a single one without. */
+  async function measure(run, marks) {
+    for (const [id, entry] of run.media) {
+      const known = Object.values(marks[id]).filter(Boolean);
+      // Premiere 26.5.4 answers with a large negative time when there is no In or Out point.
+      const without = known.length > 0 && known.every((mark) => BigInt(mark.in) < 0n && BigInt(mark.out) < 0n);
+      entry.marked = !without;
+      entry.length = null;
+      if (without && run.media.size === 1) continue;
+      try {
+        entry.length = await host.duration(entry.clip);
+      } catch (error) {
+        throw new StepError("no_duration",
+          `素材「${entry.name}」の長さを読めないため、始めませんでした。${(error && error.message) || error}`);
+      }
+    }
+  }
+
   /** What is in the project now, for the person who has to clean up. */
   async function remains(run) {
     const left = { sequence: null, completed_cuts: run.completed, step: run.step, contents: null };
     if (!run.sequence) return left;
+    if (run.staged) left.note = "作業の途中で止まったため、カットが仮の位置（後ろの方）に残っていることがあります。";
     try {
       left.sequence = { id: host.idOf(run.sequence.guid), name: run.sequence.name };
+      await sleep(quiet);
       left.contents = await host.describeSequence(run.sequence);
     } catch (error) {
       left.contents_error = String((error && error.message) || error);
@@ -259,8 +370,43 @@ function createBuilder(ppro, host, ledger, options = {}) {
     return {
       project, media, progress,
       sequence: null, known: new Set(sequences.map((sequence) => host.idOf(sequence.guid))),
-      audioCount: new Map(), completed: [], step: "準備",
+      unsure: false, // True while Premiere may have made a sequence that is not in `sequence`.
+      withAudio: new Set(plan.with_audio || []), audioCount: new Map(), completed: [], step: "準備",
+      frame: BigInt(plan.ticks_per_frame),
+      finished: new Map(), // How many clips of finished batches there are on each track.
+      staged: false, // True while clips are not at their final place.
     };
+  }
+
+  /**
+   * The new sequence in the project: it can be there although the call failed, and it can turn up late.
+   * Only the name tells that it is ours. A new sequence of another name may be somebody else's, so it is not returned.
+   * null only if the project could be read and nothing new is in it. If that is not certain, this throws.
+   */
+  async function lookForNew(run, name) {
+    let problem;
+    for (let attempt = 0; attempt < tries; attempt += 1) {
+      if (attempt) await sleep(pause);
+      problem = null;
+      try {
+        const all = await run.project.getSequences();
+        const fresh = all.filter((sequence) => !run.known.has(host.idOf(sequence.guid)));
+        const ours = fresh.find((sequence) => host.sameText(sequence.name, name));
+        if (ours) return ours;
+        if (fresh.length) {
+          problem = `名前の違う新しいシーケンス「${fresh[0].name}」がありますが、この依頼で作られたものかどうか分かりません。`;
+          continue;
+        }
+        // The list of a project that is closed or being switched may simply be empty.
+        await host.assertStillActive(run.project);
+        const present = new Set(all.map((sequence) => host.idOf(sequence.guid)));
+        if ([...run.known].some((id) => !present.has(id))) problem = "前からあるシーケンスが一覧にありません。";
+      } catch (error) {
+        problem = String((error && error.message) || error);
+      }
+    }
+    if (problem) throw new Error(problem);
+    return null;
   }
 
   async function createSequence(run, plan) {
@@ -269,23 +415,33 @@ function createBuilder(ppro, host, ledger, options = {}) {
     await host.assertStillActive(run.project);
     let failure = null;
     let made = null;
+    const source = run.media.get(plan.cuts[0].media_id).clip;
+    run.unsure = true; // From here on something may have been made, whatever Premiere answers.
     try {
-      made = await run.project.createSequenceFromMedia(plan.name, [run.media.get(plan.cuts[0].media_id).clip]);
+      made = await run.project.createSequenceFromMedia(plan.name, [source]);
     } catch (error) {
       failure = error;
     }
-    // Look in the project as well: a sequence can be there although the call failed.
-    const fresh = (await run.project.getSequences()).filter((sequence) => !run.known.has(host.idOf(sequence.guid)));
-    if (made && run.known.has(host.idOf(made.guid))) {
-      throw new StepError("not_applied", "Premiere が、新しいシーケンスではなく既存のシーケンスを返しました。");
+    const existing = Boolean(made) && run.known.has(host.idOf(made.guid));
+    const reason = existing ? "Premiere が、新しいシーケンスではなく既存のシーケンスを返しました。"
+      : String((failure && failure.message) || failure || "");
+    if (made && !existing) {
+      run.sequence = made;
+    } else {
+      try {
+        run.sequence = await lookForNew(run, plan.name);
+      } catch (error) {
+        throw new StepError("creation_unknown",
+          `シーケンスを作る操作の後、できたかどうかを確認できませんでした。${reason} / ${error.message}`);
+      }
+      // Nothing new is there. After an answer that names an existing sequence, it is still open what was done.
+      run.unsure = existing;
     }
-    run.sequence = made || fresh.find((sequence) => host.sameText(sequence.name, plan.name)) || fresh[0] || null;
     if (run.sequence) {
       ledger.update(plan.request_id, { sequence_id: host.idOf(run.sequence.guid), sequence_name: run.sequence.name });
     }
-    if (failure || !made) {
-      throw new StepError("action_failed", `シーケンスを作れませんでした。${(failure && failure.message) || ""}`);
-    }
+    if (existing) throw new StepError("not_applied", reason);
+    if (!made) throw new StepError("action_failed", `シーケンスを作れませんでした。${reason}`);
     if (!host.sameText(made.name, plan.name)) {
       throw new StepError("not_applied", `シーケンスの名前が「${made.name}」になりました。`);
     }
@@ -315,16 +471,17 @@ function createBuilder(ppro, host, ledger, options = {}) {
       let run = null;
       try {
         run = await prepare(plan, progress);
-        const marksBefore = JSON.stringify(await marksOf(run));
+        const marks = await marksOf(run);
+        const marksBefore = JSON.stringify(marks);
+        await measure(run, marks);
         await createSequence(run, plan);
         run.step = "最初のクリップを外す";
         const first = await clearFirstClips(run);
-        if (first.length) {
-          run.audioCount.set(plan.cuts[0].media_id, first.filter((clip) => clip.kind === "audio").length);
-        }
-        for (const cut of plan.cuts) await placeCut(run, cut);
+        if (first.length) checkAudio(run, "最初のクリップ", plan.cuts[0].media_id, first);
+        for (const batch of makeBatches(run, plan.cuts)) await placeBatch(run, batch);
         await addMarkers(run, plan.cuts);
         run.step = "素材の In/Out 点の確認";
+        await sleep(quiet); // From here on everything is read, here and by the server.
         await host.assertStillActive(run.project);
         if (JSON.stringify(await marksOf(run)) !== marksBefore) {
           throw new StepError("source_marks_changed", "元素材の In/Out 点が、処理の前と変わっています。");
@@ -342,17 +499,23 @@ function createBuilder(ppro, host, ledger, options = {}) {
       } catch (error) {
         const failure = error instanceof StepError
           ? error : new StepError("unexpected", String((error && error.message) || error));
-        if (!run || !run.sequence) {
-          ledger.forget(plan.request_id);
+        const record = (write) => {
+          // The answer matters more. A record that could not be written is still never built again.
+          try { write(); } catch (_error) { /* See ledger.finish. */ }
+        };
+        const reason = { code: failure.code, message: failure.message };
+        if (run && run.sequence) {
+          const left = await remains(run);
+          // The contents can be read again at any time, so only the summary is stored.
+          record(() => ledger.finish(plan.request_id, "failed", { ...reason, remains: { ...left, contents: null } }));
+          failure.details = { ...failure.details, changed: true, remains: left };
+        } else if (run && run.unsure) {
+          record(() => ledger.finish(plan.request_id, "uncertain", reason));
+          failure.details = { ...failure.details, uncertain: true };
+        } else {
+          record(() => ledger.forget(plan.request_id));
           failure.details = { ...failure.details, changed: false };
-          throw failure;
         }
-        const left = await remains(run);
-        // The contents can be read again at any time, so only the summary is stored.
-        ledger.finish(plan.request_id, "failed", {
-          code: failure.code, message: failure.message, remains: { ...left, contents: null },
-        });
-        failure.details = { ...failure.details, changed: true, remains: left };
         throw failure;
       }
     },
