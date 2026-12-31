@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A local MCP server and a UXP plugin that put a cut list made by the UnCheval editing app on a **new** Adobe Premiere sequence, and read it back to check it.
 
-It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The state after saving and reopening was checked by hand only. These checks were made with the first version of 0.1.0; what was changed since (how a failed creation and missing audio are handled) has not been checked on a real host. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
+It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The state after saving and reopening was checked by hand only. These checks were made with 0.1.0. What was changed in the current 0.1.1 (how a failed creation, a broken connection and missing audio are handled) has not been checked on a real host. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
 
 This is an independent project. It is not made, endorsed or supported by Adobe. Adobe Premiere is a trademark of Adobe.
 
@@ -47,7 +47,7 @@ Rules of `premiere_build_sequence`:
 - A cut is given in source frames counted from 0: `in_frame` is included, `out_frame` is not. Cuts are placed one after the other without gaps.
 - Nothing is created if the name is taken. Existing sequences and the In/Out points of the source are never changed.
 - `request_id` is required. Sending the same one again returns the first outcome; it never builds twice.
-- **This protection remembers only the last 50 builds.** The panel stores them, and the 51st drops the oldest one. An ID that was dropped counts as a new request (which is still refused if a sequence of that name is there).
+- **This protection remembers only the last 50 builds.** The panel stores them, and the 51st drops the oldest one. The server also remembers the IDs it has sent, but only while it is running. An ID that neither of them remembers counts as a new request (which is still refused if a sequence of that name is there).
 - If the connection breaks, or if it cannot be confirmed whether the sequence was created, the answer has `uncertain: true`. Read the sequence, or send the same `request_id` again.
 - If it fails halfway, `remains` says what is left in the project. Nothing is deleted automatically.
 - If the file says that it has audio and no audio clip was placed, the build fails. If there is no information about audio and none was placed, `unconfirmed` says 「音声は未確認」 (audio not confirmed).
@@ -94,15 +94,15 @@ Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity
 
 ## Automated tests
 
-There are 98 tests: 59 in Python and 39 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
+There are 108 tests: 67 in Python and 41 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
 
-The 59 Python tests:
+The 67 Python tests:
 
 ```bash
 uv run python -m unittest discover -s tests
 ```
 
-The 39 panel tests:
+The 41 panel tests:
 
 ```bash
 node --test "tests/plugin/*.test.js"

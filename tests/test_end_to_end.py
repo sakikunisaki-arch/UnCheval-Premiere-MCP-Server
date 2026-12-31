@@ -17,6 +17,7 @@ from pathlib import Path
 from mcp import Client
 
 from tests.helpers import TOKEN, settings
+from uncheval_premiere_mcp_server import __version__
 from uncheval_premiere_mcp_server.bridge import Bridge
 from uncheval_premiere_mcp_server.comm_check import check
 from uncheval_premiere_mcp_server.server import create_server
@@ -48,7 +49,9 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         await self.stop_panel()
         logging.disable(logging.NOTSET)
 
-    async def start_panel(self, cut_at: int = 0, token: str = TOKEN, scene: str = "", switch_at: int = 0) -> None:
+    async def start_panel(
+        self, cut_at: int = 0, token: str = TOKEN, scene: str = "", switch_at: int = 0, version: str = ""
+    ) -> None:
         self.panel = await asyncio.create_subprocess_exec(
             NODE,
             str(RUNNER),
@@ -56,7 +59,8 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             stderr=asyncio.subprocess.DEVNULL,
             env=os.environ
             | {"PANEL_PORT": str(self.settings.port), "PANEL_TOKEN": token}
-            | {"PANEL_CUT_AT": str(cut_at), "PANEL_SCENE": scene, "PANEL_SWITCH_AT": str(switch_at)},
+            | {"PANEL_CUT_AT": str(cut_at), "PANEL_SCENE": scene, "PANEL_SWITCH_AT": str(switch_at)}
+            | {"PANEL_VERSION": version},
         )
 
     async def stop_panel(self) -> str:
@@ -166,11 +170,44 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_script_for_the_real_check(self) -> None:
         """Only that the script itself works."""
-        await self.start_panel()
+        await self.start_panel(scene="existing")
         with tempfile.TemporaryDirectory() as folder:
-            for step, checks in (("build", 11), ("reopen", 10)):
+            for step, checks in (("build", 12), ("reopen", 10)):
                 code, output = await self.run_script(folder, step)
                 self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
+                self.assertIn("すべて合格", output)
+                self.assertIn(f"パネルの版: {__version__} / サーバーの版: {__version__}", output)
+
+    async def test_the_script_does_not_say_that_all_is_well_when_something_is_open(self) -> None:
+        for arguments, scene, typed, mark in (
+            (("two",), "silent-source", "1\n2\n", "[未確認]"),
+            (("build",), "", "", "[未検証]"),  # No sequence was open, so it cannot be seen whether one changes.
+        ):
+            with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
+                await self.start_panel(scene=scene)
+                code, output = await self.run_script(folder, *arguments, typed=typed)
+                await self.stop_panel()
+                self.assertEqual((code, output.count(mark), output.count("[不合格]")), (1, 1, 0), output)
+                self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_calls_a_check_that_never_began_untested(self) -> None:
+        for step in ("cutoff", "switch"):
+            with self.subTest(step), tempfile.TemporaryDirectory() as folder:
+                await self.start_panel(scene="refused")
+                code, output = await self.run_script(folder, step)
+                self.assertEqual(await self.sequences_created(), 0)
+                self.assertEqual((code, output.count("[未検証]"), output.count("[不合格]")), (1, 1, 0), output)
+                self.assertIn("list failed", output)
+                self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_stops_when_the_panel_has_another_version(self) -> None:
+        await self.start_panel(version="0.0.9")
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "build")
+        self.assertEqual(await self.sequences_created(), 0, output)
+        self.assertEqual((code, output.count("合格]")), (1, 0), output)
+        self.assertIn(f"パネルの版: 0.0.9 / サーバーの版: {__version__}", output)
+        self.assertIn("中止", output)
 
     async def test_the_script_for_the_other_real_checks(self) -> None:
         for arguments, panel, typed, checks in (

@@ -274,6 +274,7 @@ function createBuilder(ppro, host, ledger, options = {}) {
 
   /**
    * The new sequence in the project: it can be there although the call failed, and it can turn up late.
+   * Only the name tells that it is ours. A new sequence of another name may be somebody else's, so it is not returned.
    * null only if the project could be read and nothing new is in it. If that is not certain, this throws.
    */
   async function lookForNew(run, name) {
@@ -284,7 +285,12 @@ function createBuilder(ppro, host, ledger, options = {}) {
       try {
         const all = await run.project.getSequences();
         const fresh = all.filter((sequence) => !run.known.has(host.idOf(sequence.guid)));
-        if (fresh.length) return fresh.find((sequence) => host.sameText(sequence.name, name)) || fresh[0];
+        const ours = fresh.find((sequence) => host.sameText(sequence.name, name));
+        if (ours) return ours;
+        if (fresh.length) {
+          problem = `名前の違う新しいシーケンス「${fresh[0].name}」がありますが、この依頼で作られたものかどうか分かりません。`;
+          continue;
+        }
         // The list of a project that is closed or being switched may simply be empty.
         await host.assertStillActive(run.project);
         const present = new Set(all.map((sequence) => host.idOf(sequence.guid)));

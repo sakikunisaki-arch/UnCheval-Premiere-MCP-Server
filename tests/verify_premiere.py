@@ -26,6 +26,8 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from uncheval_premiere_mcp_server import __version__
+
 ROOT = Path(__file__).resolve().parents[1]
 FPS = "30000/1001"
 CUTS = [
@@ -60,10 +62,15 @@ class Stop(Exception):
 class Report:
     def __init__(self) -> None:
         self.failed = 0
+        self.open = 0  # Neither passed nor failed.
 
     def check(self, label: str, good: bool, found: Any = "") -> None:
         self.failed += not good
         print(f"  [{'合格' if good else '不合格'}] {label}" + ("" if good else f"\n           実際: {found}"))
+
+    def leave_open(self, mark: str, text: str) -> None:
+        self.open += 1
+        print(f"  [{mark}] {text}")
 
 
 def rows(sequence: dict[str, Any], track: str) -> list[tuple[Any, ...]]:
@@ -106,7 +113,13 @@ async def connected(session: ClientSession) -> dict[str, Any]:
     while time.monotonic() < ends:
         status = await call(session, "premiere_get_status")
         if status.get("connected"):
-            print(f"Premiere {status['premiere_version']} / {status['os']} / プロジェクト: {status['project_name']}\n")
+            print(f"Premiere {status['premiere_version']} / {status['os']} / プロジェクト: {status['project_name']}")
+            print(f"パネルの版: {status['plugin_version']} / サーバーの版: {__version__}\n")
+            if status["plugin_version"] != __version__:
+                raise Stop(
+                    "パネルとサーバーの版が違うため、正しく確かめられません。何も作っていません。"
+                    "手順書の「パネルを新しくする」のとおりに入れ直してから、もう一度実行してください。"
+                )
             if not status["project_name"]:
                 raise Stop("Premiere でプロジェクトを開いてから、もう一度実行してください。")
             return status
@@ -179,9 +192,18 @@ def show_failed_build(answer: dict[str, Any], step: str = "build") -> None:
     print(f"\n詳しい内容は verify_{step}.json にあります。別の方法では作り直していません。")
 
 
-def show_unconfirmed(answer: dict[str, Any]) -> None:
+def show_unconfirmed(report: Report, answer: dict[str, Any]) -> None:
     for note in answer.get("unconfirmed", []):
-        print(f"  [未確認] {note}")
+        report.leave_open("未確認", note)
+
+
+def never_began(answer: dict[str, Any]) -> bool:
+    """Nothing was created, so there was nothing that could be cut off or switched away from."""
+    if answer.get("changed") is not False:
+        return False
+    print(f"  [未検証] 配置が始まる前に止まりました。何も作っていません。\n           理由: {answer['error']}")
+    print("           理由を確かめてから、もう一度実行してください。")
+    return True
 
 
 async def build(session: ClientSession) -> int:
@@ -223,7 +245,7 @@ async def build(session: ClientSession) -> int:
         raise Stop(f"読み戻せません: {read['error']}")
     save("verify_build.json", state | {"read": read})
     check_sequence(report, read)
-    show_unconfirmed(answer)
+    show_unconfirmed(report, answer)
     again = await call(session, "premiere_build_sequence", request)
     report.check(
         "同じ request_id の再送で二重に作らない", bool(again.get("replayed") and again["ok"]), again.get("error")
@@ -241,7 +263,9 @@ async def build(session: ClientSession) -> int:
             now.get("error", "内容が違います"),
         )
     else:
-        print("  [未検証] 既存シーケンスが変わらないこと（シーケンスを 1 本開いてから実行すると確認できます）")
+        report.leave_open(
+            "未検証", "既存シーケンスが変わらないこと（シーケンスを 1 本開いてから実行すると確認できます）"
+        )
     return finish(report, "次は手順書の「保存して開き直した後の照合」に進んでください。")
 
 
@@ -328,7 +352,7 @@ async def two(session: ClientSession) -> int:
         rows_wanted = [row for row in TWO if row[0] == which]
         good = all([row for row in found(track) if row[0] == which] == rows_wanted for track in mine)
         report.check(f"{which + 1} 本目の音声の位置・区間・無効状態（{len(mine)} 本）", good, [found(t) for t in mine])
-    show_unconfirmed(answer)
+    show_unconfirmed(report, answer)
     return finish(report, "Premiere で開き、2 つの素材の音がそれぞれ正しく鳴るかも確かめてください。")
 
 
@@ -349,7 +373,7 @@ async def many(session: ClientSession, count: int) -> int:
     done = answer["sequence"]
     report.check(f"映像 {count} カット", done["video_clips"] == count, done["video_clips"])
     report.check(f"総尺 {count * LONG} フレーム", done["total_frames"] == count * LONG, done["total_frames"])
-    show_unconfirmed(answer)
+    show_unconfirmed(report, answer)
     print(f"  所要時間（配置と照合）: {seconds:.1f} 秒（1 カットあたり {seconds / count:.2f} 秒）")
     return finish(report, "所要時間を結果表に書いてください。")
 
@@ -362,6 +386,8 @@ async def cutoff(session: ClientSession) -> int:
     lost = await call(session, "premiere_build_sequence", request)
     if lost["ok"]:
         print("  [未検証] 接続が切れる前に、配置が終わりました。もう一度実行し、早めに押してください。")
+        return 1
+    if never_began(lost):
         return 1
     report.check("切れたときに「不明」と返す", bool(lost.get("uncertain")) and "changed" not in lost, lost)
     print("つながり直して、配置が終わるのを待っています（最大 10 分）…")
@@ -389,6 +415,8 @@ async def switch(session: ClientSession) -> int:
     if answer["ok"]:
         print("  [未検証] 切り替わる前に、配置が終わりました。もう一度実行し、早めに切り替えてください。")
         return 1
+    if never_began(answer):
+        return 1
     report.check("切り替わったことを理由に止まる", answer.get("code") == "project_changed", answer["error"])
     remains = answer.get("remains") or {}
     name = (remains.get("sequence") or {}).get("name")
@@ -404,6 +432,11 @@ async def switch(session: ClientSession) -> int:
 def finish(report: Report, next_step: str) -> int:
     if report.failed:
         print(f"\n不合格の項目が {report.failed} 件あります。この画面の内容を、そのまま記録してください。")
+        return 1
+    if report.open:
+        print(f"\n不合格はありませんが、確かめられていない項目が {report.open} 件あります。")
+        print("その項目は、合格にしないでください。")
+        print(next_step)
         return 1
     print(f"\nこの段階の項目は、すべて合格です。{next_step}")
     return 0

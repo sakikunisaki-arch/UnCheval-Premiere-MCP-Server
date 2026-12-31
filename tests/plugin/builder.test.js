@@ -263,6 +263,47 @@ test("a sequence that turns up after a failed creation is reported as left over"
   assert.equal((await handle("find_build", { request_id: "fixed-1" })).record.sequence_id, made.id);
 });
 
+/** Creating fails, and at the same moment a sequence of another name turns up, for example made by somebody else. */
+const strangerDuringCreate = (more = {}) => {
+  const fake = createFakePremiere({
+    onCreate: () => {
+      fake.stranger = new fake.Sequence("別の人のシーケンス");
+      fake.sequences.push(fake.stranger);
+      if (!more.afterCreate) throw new Error("creation failed");
+    },
+    ...more,
+  });
+  return fake;
+};
+
+test("a new sequence of another name is never taken for the result", async () => {
+  const fake = strangerDuringCreate();
+  const storage = fakeStorage();
+  const handle = handlersFor(fake, storage);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.code, "creation_unknown");
+  await assertUncertain(fake, handle, storage, error);
+  const { record } = await handle("find_build", { request_id: "fixed-1" });
+  assert.equal("sequence_id" in record, false);
+  assert.equal(record.sequence_name, "固定テスト");
+  const said = JSON.stringify([error.message, error.details, record]);
+  assert.equal(said.includes(fake.stranger.id), false, said);
+});
+
+test("the search goes on past a new sequence of another name", async () => {
+  let made = null;
+  let reads = 0;
+  const fake = strangerDuringCreate({
+    afterCreate: (sequence) => { made = sequence; throw new Error("creation failed"); },
+    onList: (list) => (made && (reads += 1) < 2 ? list.filter((sequence) => sequence !== made) : list),
+  });
+  const handle = handlersFor(fake);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.details.changed, true);
+  assert.equal(error.details.remains.sequence.id, made.id);
+  assert.equal((await handle("find_build", { request_id: "fixed-1" })).record.sequence_id, made.id);
+});
+
 test("a creation that failed for certain changes nothing, and the request_id is free again", async () => {
   let broken = true;
   const fake = createFakePremiere({ onCreate: () => { if (broken) throw new Error("creation failed"); } });

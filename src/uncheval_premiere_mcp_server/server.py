@@ -53,9 +53,11 @@ SERVER_INSTRUCTIONS = (
 
 @dataclass
 class _Known:
+    """A build that was sent to the panel. It is never sent again, unless the panel says that nothing was changed."""
+
     fingerprint: str
+    record: dict[str, Any]  # What is known here, in case the panel loses its own record of the build.
     answer: dict[str, Any] | None = None  # None: the outcome is not known here; the panel has to be asked.
-    record: dict[str, Any] | None = None  # What the panel said, in case it loses its own record of the build.
 
 
 def _error(exc: Exception, **more: Any) -> dict[str, Any]:
@@ -170,7 +172,7 @@ class Tools:
             tried_before = known is not None
             try:
                 record = (await self.bridge.request("find_build", {"request_id": request_id})).get("record")
-                if not record and known and known.record:
+                if not record and known:
                     record = known.record | {"fingerprint": content, "sequence_name": sequence_name}
                 if record:
                     tried_before = True
@@ -188,26 +190,34 @@ class Tools:
     # ------------------------------------------------------------------ building
 
     async def _build(self, plan: Plan) -> dict[str, Any]:
-        self._builds[plan.request_id] = _Known(plan.fingerprint)  # Unknown until there is an answer.
+        # Kept from right before the sending, so that it is there however this ends: also if the connection breaks, no
+        # answer comes, or the call is cancelled. Until the sending nothing can have changed, and the ID stays free.
+        known = _Known(plan.fingerprint, _uncertain_record("The build was sent, but its outcome did not arrive."))
+
+        def remember() -> None:
+            self._builds[plan.request_id] = known
+
         try:
-            result = await self.bridge.request("build", plan.to_wire(), reply_timeout=BUILD_REPLY_TIMEOUT)
+            result = await self.bridge.request(
+                "build", plan.to_wire(), reply_timeout=BUILD_REPLY_TIMEOUT, before_send=remember
+            )
         except PanelError as exc:
             if exc.details.get("changed") is False:
                 del self._builds[plan.request_id]  # Nothing was created, so the ID is free again.
                 return _error(exc, changed=False)
             if "remains" not in exc.details:
-                self._builds[plan.request_id].record = {"state": "uncertain", "outcome": {"message": str(exc)}}
+                known.record = _uncertain_record(str(exc))
                 return _error(exc, uncertain=True, hint=_uncertain_hint(plan.name))
             answer = _error(exc, changed=True, remains=_describe_remains(exc.details))
             answer.pop("details", None)
-            self._builds[plan.request_id].answer = answer
+            known.answer = answer
             return answer
         except BridgeError as exc:
-            if not exc.uncertain:  # Not connected any more before the request was sent.
-                del self._builds[plan.request_id]
+            if plan.request_id not in self._builds:  # Not connected any more before the request was sent.
                 return _error(exc, changed=False)
+            known.record = _uncertain_record(str(exc))
             return _error(exc, hint=_uncertain_hint(plan.name))
-        self._builds[plan.request_id].record = {"state": "done", "sequence_id": result["sequence_id"]}
+        known.record = {"state": "done", "sequence_id": result["sequence_id"]}
         return await self._verify(plan, result["sequence_id"])
 
     async def _verify(self, plan: Plan, sequence_id: str) -> dict[str, Any]:
@@ -232,7 +242,8 @@ class Tools:
         doubts = unconfirmed(plan, answer)
         if doubts:
             outcome["unconfirmed"] = doubts
-        self._builds[plan.request_id] = _Known(plan.fingerprint, outcome)
+        record = {"state": "done", "sequence_id": sequence_id}
+        self._builds[plan.request_id] = _Known(plan.fingerprint, record, outcome)
         return outcome
 
     async def _resume(
@@ -298,6 +309,10 @@ class Tools:
 
     async def _read(self, name: str | None, sequence_id: str | None) -> dict[str, Any]:
         return await self.bridge.request("read_sequence", {"name": name, "id": sequence_id})
+
+
+def _uncertain_record(message: str) -> dict[str, Any]:
+    return {"state": "uncertain", "outcome": {"message": message}}
 
 
 def _uncertain_hint(name: str) -> str:
