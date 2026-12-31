@@ -136,6 +136,16 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         for track, starts in (("V1", [0, 60, 150, 180]), ("A1", [0, 60, 150, 180]), ("A2", [0, 150])):
             self.assertEqual([c["start_frame"] for c in read["clips"] if c["track"] == track], starts, track)
 
+    async def test_damage_to_a_finished_cut_is_found_at_the_end(self) -> None:
+        """The panel does not look at finished cuts again, so this has to come out in the last comparison."""
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel(scene="damaged")
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+            answer = (await client.call_tool("premiere_build_sequence", REQUEST)).structured_content
+        self.assertEqual((answer["ok"], answer.get("verified"), answer["changed"]), (False, False, True), answer)
+        self.assertTrue(any(line.startswith("cut 1 ") for line in answer["differences"]), answer["differences"])
+
     async def test_a_creation_nobody_can_confirm_is_not_repeated(self) -> None:
         bridge = Bridge(self.settings)
         async with Client(create_server(bridge)) as client:
@@ -156,6 +166,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         script.parent.mkdir(exist_ok=True)
         shutil.copy(Path(__file__).parent / "verify_premiere.py", script)
         environment = {"PREMIERE_MCP_PORT": str(self.settings.port), "PREMIERE_MCP_TOKEN": TOKEN}
+        environment["VERIFY_WATCH_SECONDS"] = "0.2"
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             str(script),
@@ -172,7 +183,7 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         """Only that the script itself works."""
         await self.start_panel(scene="existing")
         with tempfile.TemporaryDirectory() as folder:
-            for step, checks in (("build", 12), ("reopen", 10)):
+            for step, checks in (("build", 13), ("reopen", 10)):
                 code, output = await self.run_script(folder, step)
                 self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
                 self.assertIn("すべて合格", output)
@@ -209,12 +220,30 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"パネルの版: 0.0.9 / サーバーの版: {__version__}", output)
         self.assertIn("中止", output)
 
+    async def test_the_script_notices_when_premiere_goes_away_after_the_build(self) -> None:
+        await self.start_panel(scene="dies")
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "many", "5")
+        self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (1, 2, 1), output)
+        self.assertIn("[不合格] 終わった後も Premiere が動いている", output)
+        self.assertNotIn("すべて合格", output)
+
+    async def test_the_script_notices_when_a_build_that_was_cut_off_is_forgotten(self) -> None:
+        await self.start_panel(scene="forgets")
+        with tempfile.TemporaryDirectory() as folder:
+            code, output = await self.run_script(folder, "cutoff")
+        self.assertEqual(await self.sequences_created(), 1, output)
+        self.assertEqual(code, 1, output)
+        self.assertIn("[不合格] 同じ request_id の再送で、最初の結果が返る", output)
+        self.assertIn("[不合格] サーバーを起動し直した後の再送でも、最初の結果が返る", output)
+        self.assertNotIn("すべて合格", output)
+
     async def test_the_script_for_the_other_real_checks(self) -> None:
         for arguments, panel, typed, checks in (
-            (("two",), {"scene": "two-sources"}, "2\n1\n", 4),
-            (("many", "50"), {}, "", 2),
-            (("cutoff",), {"cut_at": 30}, "", 3),
-            (("switch",), {"switch_at": 30}, "", 3),
+            (("two",), {"scene": "two-sources"}, "2\n1\n", 5),
+            (("many", "50"), {}, "", 3),
+            (("cutoff",), {"scene": "slow"}, "", 5),
+            (("switch",), {"switch_at": 30}, "", 4),
         ):
             with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
                 await self.start_panel(**panel)

@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A local MCP server and a UXP plugin that put a cut list made by the UnCheval editing app on a **new** Adobe Premiere sequence, and read it back to check it.
 
-It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The state after saving and reopening was checked by hand only. These checks were made with 0.1.0. What was changed in the current 0.1.1 (how a failed creation, a broken connection and missing audio are handled) has not been checked on a real host. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
+It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The sequence of the fixed test was still the same after saving and reopening the project. **With 0.1.1 and 0.1.2, Premiere crashed with 100 cuts.** The current 0.1.3 places the cuts in a new way, and the fixed test, 50 cuts and 100 cuts passed. 100 cuts were tried only twice, so it is not certain that the crash is gone: always save the project before placing cuts. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
 
 This is an independent project. It is not made, endorsed or supported by Adobe. Adobe Premiere is a trademark of Adobe.
 
@@ -94,15 +94,15 @@ Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity
 
 ## Automated tests
 
-There are 108 tests: 67 in Python and 41 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
+There are 123 tests: 70 in Python and 53 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
 
-The 67 Python tests:
+The 70 Python tests:
 
 ```bash
 uv run python -m unittest discover -s tests
 ```
 
-The 41 panel tests:
+The 53 panel tests:
 
 ```bash
 node --test "tests/plugin/*.test.js"

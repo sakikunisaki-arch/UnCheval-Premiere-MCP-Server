@@ -4,7 +4,7 @@
     uv run python tests/verify_premiere.py reopen    check it again after saving, closing and opening the project
     uv run python tests/verify_premiere.py two       cuts from two sources, for example with different audio
     uv run python tests/verify_premiere.py many 50   how long 50 (or 100) cuts take
-    uv run python tests/verify_premiere.py cutoff    the connection is cut while the cuts are being placed
+    uv run python tests/verify_premiere.py cutoff    this program cuts the connection while the cuts are being placed
     uv run python tests/verify_premiere.py switch    another project is opened while the cuts are being placed
 
 Everything read is kept in verify_<step>.json (project and file names included).
@@ -23,10 +23,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import Client, ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from uncheval_premiere_mcp_server import __version__
+from uncheval_premiere_mcp_server.bridge import Bridge
+from uncheval_premiere_mcp_server.server import create_server
+from uncheval_premiere_mcp_server.settings import load_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 FPS = "30000/1001"
@@ -52,6 +55,8 @@ TWO = [
     (1, 180, 200, 10, 30, False),
 ]
 LONG = 15  # Frames of each cut in the tests with many cuts.
+WATCH = float(os.environ.get("VERIFY_WATCH_SECONDS", "30"))  # How long to look on after a build.
+CUT_OFF_AFTER = 50  # The connection is cut when this one of 100 cuts is put down.
 CLIP_FIELDS = ("start_frame", "end_frame", "source_in_frame", "source_out_frame", "disabled")
 
 
@@ -99,14 +104,14 @@ def check_sequence(report: Report, sequence: dict[str, Any]) -> None:
     report.check("タイムコード表示がドロップフレーム", sequence["timecode_mode"] == "DF", sequence["timecode_mode"])
 
 
-async def call(session: ClientSession, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+async def call(session: ClientSession | Client, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     result = await session.call_tool(name, arguments or {})
     if result.is_error or not isinstance(result.structured_content, dict):
         raise Stop(f"{name} がエラーを返しました: {result.content}")
     return result.structured_content
 
 
-async def connected(session: ClientSession) -> dict[str, Any]:
+async def connected(session: ClientSession | Client) -> dict[str, Any]:
     status: dict[str, Any] = {}
     ends = time.monotonic() + 120
     waiting = False
@@ -130,7 +135,7 @@ async def connected(session: ClientSession) -> dict[str, Any]:
     raise Stop(f"パネルとつながりませんでした。{status.get('error') or status.get('hint')}")
 
 
-async def all_media(session: ClientSession) -> list[dict[str, Any]]:
+async def all_media(session: ClientSession | Client) -> list[dict[str, Any]]:
     media: list[dict[str, Any]] = []
     while True:
         page = await call(session, "premiere_list_media", {"offset": len(media), "limit": 100})
@@ -190,6 +195,22 @@ def show_failed_build(answer: dict[str, Any], step: str = "build") -> None:
     if answer.get("uncertain"):
         print("           途中で切れたため、シーケンスが残っているかもしれません。Premiere で確かめてください。")
     print(f"\n詳しい内容は verify_{step}.json にあります。別の方法では作り直していません。")
+
+
+async def watch(session: ClientSession | Client, report: Report) -> None:
+    """Premiere has crashed about a second after a build that was fine. A result alone does not show that."""
+    print(f"  終わった後の様子を {WATCH:g} 秒見ています。Premiere を操作しないでください…")
+    ends = time.monotonic() + WATCH
+    while True:
+        status = await call(session, "premiere_get_status")
+        if not status.get("connected") or time.monotonic() >= ends:
+            break
+        await asyncio.sleep(min(2.0, WATCH))
+    report.check(
+        "終わった後も Premiere が動いている",
+        bool(status.get("connected")),
+        "パネルとの接続が切れました。Premiere が落ちていないか確かめてください。",
+    )
 
 
 def show_unconfirmed(report: Report, answer: dict[str, Any]) -> None:
@@ -266,6 +287,7 @@ async def build(session: ClientSession) -> int:
         report.leave_open(
             "未検証", "既存シーケンスが変わらないこと（シーケンスを 1 本開いてから実行すると確認できます）"
         )
+    await watch(session, report)
     return finish(report, "次は手順書の「保存して開き直した後の照合」に進んでください。")
 
 
@@ -353,6 +375,7 @@ async def two(session: ClientSession) -> int:
         good = all([row for row in found(track) if row[0] == which] == rows_wanted for track in mine)
         report.check(f"{which + 1} 本目の音声の位置・区間・無効状態（{len(mine)} 本）", good, [found(t) for t in mine])
     show_unconfirmed(report, answer)
+    await watch(session, report)
     return finish(report, "Premiere で開き、2 つの素材の音がそれぞれ正しく鳴るかも確かめてください。")
 
 
@@ -375,34 +398,72 @@ async def many(session: ClientSession, count: int) -> int:
     report.check(f"総尺 {count * LONG} フレーム", done["total_frames"] == count * LONG, done["total_frames"])
     show_unconfirmed(report, answer)
     print(f"  所要時間（配置と照合）: {seconds:.1f} 秒（1 カットあたり {seconds / count:.2f} 秒）")
+    await watch(session, report)
     return finish(report, "所要時間を結果表に書いてください。")
 
 
-async def cutoff(session: ClientSession) -> int:
+async def cutoff() -> int:
+    """A build takes less than a second, too short to press a button in time. So here the server runs inside this
+    program, which breaks the connection itself at a chosen cut. The panel and Premiere do not know that it is a test.
+    """
     report = Report()
-    await connected(session)
-    request = new_request("切断テスト", many_cuts(choose(await all_media(session)), 100))
-    print("100 カットを並べ始めました。\n★ いますぐ、Premiere のパネルで「再接続」を 1 回だけ押してください。")
-    lost = await call(session, "premiere_build_sequence", request)
-    if lost["ok"]:
-        print("  [未検証] 接続が切れる前に、配置が終わりました。もう一度実行し、早めに押してください。")
-        return 1
-    if never_began(lost):
-        return 1
-    report.check("切れたときに「不明」と返す", bool(lost.get("uncertain")) and "changed" not in lost, lost)
-    print("つながり直して、配置が終わるのを待っています（最大 10 分）…")
-    ends = time.monotonic() + 600
-    again = lost
-    while time.monotonic() < ends:
-        again = await call(session, "premiere_build_sequence", request)
-        if again.get("code") not in ("still_running", "not_connected", "connection_lost"):
-            break
-        await asyncio.sleep(1)
-    save("verify_cutoff.json", {"request": request, "lost": lost, "again": again})
-    report.check("同じ request_id の再送で、最初の結果が返る", bool(again["ok"] and again.get("replayed")), again)
-    read = await call(session, "premiere_read_sequence", {"sequence_name": request["sequence_name"]})
-    report.check("同じ名前のシーケンスが 1 本だけある", read["ok"], read.get("error"))
-    return finish(report, "")
+    cut_off: list[str] = []
+
+    def watcher(event: str, data: dict[str, Any]) -> None:
+        if event == "progress" and not cut_off and str(data["step"]).startswith(f"カット {CUT_OFF_AFTER}:"):
+            cut_off.append(data["step"])
+            bridge._panel.socket.transport.abort()  # Like a broken line: no goodbye to the panel.
+
+    bridge = Bridge(load_settings(), watcher=watcher)
+    async with Client(create_server(bridge)) as session:
+        try:
+            await connected(session)
+            request = new_request("切断テスト", many_cuts(choose(await all_media(session)), 100))
+        except Stop as exc:
+            print(f"\n中止: {exc}")
+            return 1
+        print("100 カットを並べ、途中で接続を切ります。終わるまで Premiere を操作しないでください…")
+        lost = await call(session, "premiere_build_sequence", request)
+        if never_began(lost):
+            return 1
+        if lost["ok"] or not cut_off:
+            save("verify_cutoff.json", {"request": request, "lost": lost})
+            print(
+                f"  [未検証] 接続を切る前に終わりました。もう一度実行してください。\n           {lost.get('error', '')}"
+            )
+            return 1
+        print(f"  接続を切った所: {cut_off[0]}")
+        report.check("切れたときに「不明」と返す", bool(lost.get("uncertain")) and "changed" not in lost, lost)
+        print("  つながり直して、配置が終わるのを待っています…")
+        again = await resend(session, request)
+        report.check("同じ request_id の再送で、最初の結果が返る", bool(again["ok"] and again.get("replayed")), again)
+
+    async with Client(create_server(Bridge(load_settings()))) as session:  # A server that knows nothing about it.
+        fresh = await resend(session, request)
+        save(
+            "verify_cutoff.json", {"cut_off": cut_off, "request": request, "lost": lost, "again": again, "fresh": fresh}
+        )
+        same = fresh.get("sequence", {}).get("sequence_id") == again.get("sequence", {}).get("sequence_id")
+        report.check(
+            "サーバーを起動し直した後の再送でも、最初の結果が返る",
+            bool(fresh["ok"] and fresh.get("replayed") and same),
+            fresh,
+        )
+        read = await call(session, "premiere_read_sequence", {"sequence_name": request["sequence_name"]})
+        report.check("同じ名前のシーケンスが 1 本だけある", read["ok"], read.get("error"))
+        await watch(session, report)
+    return finish(report, "Premiere で、作られたシーケンスが 1 本だけであることも見てください。")
+
+
+async def resend(session: Client, request: dict[str, Any]) -> dict[str, Any]:
+    """The same request again, until the panel is back and Premiere has finished."""
+    ends = time.monotonic() + 120
+    while True:
+        answer = await call(session, "premiere_build_sequence", request)
+        waiting = answer.get("code") in ("still_running", "not_connected", "connection_lost")
+        if not waiting or time.monotonic() >= ends:
+            return answer
+        await asyncio.sleep(0.5)
 
 
 async def switch(session: ClientSession) -> int:
@@ -426,6 +487,7 @@ async def switch(session: ClientSession) -> int:
     report.check(
         "切り替えた先のプロジェクトには作っていない", other.get("code") == "sequence_not_found", other.get("error")
     )
+    await watch(session, report)
     return finish(report, "元のプロジェクトに戻り、作りかけのシーケンスを確かめてから、手で消してください。")
 
 
@@ -443,6 +505,8 @@ def finish(report: Report, next_step: str) -> int:
 
 
 async def main(step: str, count: int) -> int:
+    if step == "cutoff":
+        return await cutoff()
     server = StdioServerParameters(
         command=sys.executable, args=["-m", "uncheval_premiere_mcp_server"], env=dict(os.environ)
     )
@@ -451,7 +515,7 @@ async def main(step: str, count: int) -> int:
         try:
             if step == "many":
                 return await many(session, count)
-            steps = {"build": build, "reopen": reopen, "two": two, "cutoff": cutoff, "switch": switch}
+            steps = {"build": build, "reopen": reopen, "two": two, "switch": switch}
             return await steps[step](session)
         except Stop as exc:
             print(f"\n中止: {exc}")

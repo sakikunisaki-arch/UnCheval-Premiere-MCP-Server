@@ -36,16 +36,22 @@
 
 | 報告 | この PoC への影響と対応 |
 | :--- | :--- |
-| v26.2 で、映像クリップの `createSetInPointAction` の結果が、**保存して開き直すと元に戻る**（音声は戻らない）：[報告](https://community.adobe.com/bug-reports-728/trackitem-createsetinpointaction-does-not-persist-across-save-reopen-for-video-tracks-in-uxp-in-points-revert-to-the-source-clip-s-original-in-point-audio-trackitems-unaffected-regression-in-26-2-1624188) | Mac の v26.5.4 では、手動の確認で問題は見つかりませんでした（2026-12-31）。フレーム単位の照合（手順 6 の `reopen`）はしていないため、直ったとは言い切れません。別の方法へは自動で切り替えません |
+| v26.2 で、映像クリップの `createSetInPointAction` の結果が、**保存して開き直すと元に戻る**（音声は戻らない）：[報告](https://community.adobe.com/bug-reports-728/trackitem-createsetinpointaction-does-not-persist-across-save-reopen-for-video-tracks-in-uxp-in-points-revert-to-the-source-clip-s-original-in-point-audio-trackitems-unaffected-regression-in-26-2-1624188) | Mac の v26.5.4 では起きていません。保存して Premiere を起動し直した後、フレーム単位の照合（手順 6 の `reopen`）で、3 カットのイン点が保存前と同じでした（2026-12-31、パネル 0.1.3）。ほかの版では未確認です。別の方法へは自動で切り替えません |
 | In 点を変えると、クリップの開始位置も一緒に動く版がある：[質問](https://community.adobe.com/questions-729/uxp-premiere-pro-how-to-slip-edit-a-videocliptrackitem-razor-blade-equivalent-1624762) | 動いた後の位置を読み、ずれた分だけ戻します。動かない版でも同じ結果になります |
 | 成功と返っても、実際には変わっていないことがある：[25.3 beta](https://forums.creativeclouddeveloper.com/t/silent-failure-executetransaction-with-createsetinpoint-outpointaction-shows-success-but-no-changes-applied-in-premiere-pro-25-3-beta/10765)、[26.3.2](https://forums.creativeclouddeveloper.com/t/uxp-premiere-a-class-of-apis-report-success-resolve-before-the-operation-is-applied-or-validated-in-out-setters-importfiles-importaecomps-create-action-repro-in-shipping-26-3-2/12358) | 1 操作ごとに読み戻し、変わっていなければ止めます |
 | 音声だけを前に動かすと、映像とのリンクが切れる：[報告](https://forums.creativeclouddeveloper.com/t/reatemoveaction-bugs-invisible-same-source-clip-after-move-and-av-link-breaks-on-backward-audio-move/11831) | 映像と音声を 1 回の操作でまとめて動かします。リンクは手順 7 で目視します |
 | v26.2 で、通信の許可が効かないことがある：[報告](https://forums.creativeclouddeveloper.com/t/installed-uxp-plugin-only-gets-network-permission-after-udt-loads-dev-version-in-same-session-premiere-26-2/11881) | つながるまで自動で試し直し、エラーをパネルに出します |
+| 小さな変更のたびに全クリップを詳しく読み戻すと、**Premiere が異常終了する**（26.5.3 の Mac）。変更だけ、読み取りだけでは起きず、変更をすべて終えて 0.5 秒待ってから 1 度だけ読むと起きなかった。ただし別の開発者は、**この方法でも改善はわずかで、防ぎきれない**と答えている（利用者全体で約 750 件）：[報告](https://forums.creativeclouddeveloper.com/t/how-to-prevent-ui-freezes-and-crashes-during-bulk-timeline-edits-via-uxp-api/11882) | Mac v26.5.4 の 100 カットの配置で、2 回起きた（0.1.1 は配置中、0.1.2 は照合が終わった約 1 秒後）。止まった場所は、どちらも報告に挙がっているもの（`ConcludeDeferred`、`napi_delete_reference`）と同じ。0.1.2 で、配置中は新しく置いたクリップだけを読み、全体の照合は 0.5 秒待ってから最後に行うようにしたが、**止まらなかった**。0.1.3 で、全カットをまとめて置き、まとめて直す方式に変えた（受け取るクリップの数は、模擬の Premiere で 100 カットのとき約 41,500 個から約 1,000 個）。0.1.3 では、実機の 100 カットを 2 回試し、異常終了しなかった。2 回だけなので、直ったとは言い切れない |
 
 ## 決めたこと
 
 - **通信の許可は `"domains": "all"`**：公式の[マニフェストの説明](https://developer.adobe.com/premiere-pro/uxp/plugins/concepts/manifest)にある書き方です。`ws://` とポート番号を個別に許可する書き方は公式資料に例がなく、これを使うと、つながらない原因が書き方なのか Mac の制限なのか区別できなくなります。つなぐ先は、プログラムの中で `127.0.0.1` に固定しています。
 - **Mac の `ws://`**：[通信の説明](https://developer.adobe.com/premiere-pro/uxp/resources/recipes/network)には「macOS は `http://` を制限する」とあり、`ws://` については書かれていません。実機では、v26.5.4 で `ws://127.0.0.1` が通りました（2026-12-31）。v25.6.6 は未検証です。
 - **音声の誤差**：映像は 1 tick のずれも許しません。音声はサンプルの境目でしか切れないため、1 サンプル（32kHz で約 0.03 ミリ秒）までの差を同じとみなします。
-- **処理の順序**：前のカットから順に置きます。素材を丸ごと上書きしても、その時点で後ろには何もないため、配置済みのカットは壊れません。
+- **処理の順序**：Premiere から受け取るクリップの数を減らすため、カットをまとめて扱います。
+  1. できあがりの位置より後ろに、カットごとの区画を取り、素材を 1 つずつ置きます。素材を丸ごと上書きしても、消えるのは前に置いた素材の余りだけです。余りの切れ端が残らないように、短い素材から先に置きます。
+  2. イン点、アウト点をまとめて付け、できあがりの位置へまとめて動かし、最後に無効にします。1 つ終わるたびに読み戻し、違えば止めます。
+  - 1 回の操作にまとめた動作がどの順で実行されるかは、公式資料に書かれていません。そのため、どの順でもカット同士が重ならない位置に区画を取っています。
+  - シーケンスの長さは 24 時間までという[報告](https://community.adobe.com/questions-729/is-there-a-maximum-length-for-a-sequence-1409015)があります（公式資料では未確認）。区画の合計が 8 時間を超えるときは、何回かに分けます。
+  - 途中で止まると、どのカットまで終わったかは「まとまり」の単位でしか分かりません。カットが仮の位置に残ることもあります。
 - **フレームレート**：1 つのシーケンスに使う素材は、すべて同じフレームレートに限ります。

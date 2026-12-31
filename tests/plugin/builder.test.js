@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createHandlers } = require("../../plugin/src/handlers.js");
 const { createLedger } = require("../../plugin/src/ledger.js");
-const { FRAME, createFakePremiere, fakeStorage } = require("./fake_premiere.js");
+const { FRAME, SECOND, createFakePremiere, fakeStorage } = require("./fake_premiere.js");
 
 const ticks = (frames) => String(BigInt(frames) * FRAME);
 const cut = (index, start, sourceIn, sourceOut, more = {}) => ({
@@ -20,8 +20,10 @@ const fixedPlan = (more = {}) => ({
     cut(2, 150, 120, 150),
   ], ...more,
 });
-const handlersFor = (fake, storage = fakeStorage()) =>
-  createHandlers(fake.ppro, storage, { sleep: async () => {}, tries: 2 });
+const handlersFor = (fake, storage = fakeStorage(), more = {}) =>
+  createHandlers(fake.ppro, storage, { sleep: async () => {}, tries: 2, ...more });
+/** So little room that every cut is a batch of its own. */
+const ONE_BY_ONE = { room: 1n };
 const placed = (sequence, kind) => sequence.clips.filter((clip) => clip.kind === kind)
   .sort((a, b) => (a.start < b.start ? -1 : 1))
   .map((clip) => [clip.start / FRAME, clip.end / FRAME, clip.in / FRAME, clip.disabled].map((v) => (typeof v === "bigint" ? Number(v) : v)));
@@ -31,11 +33,12 @@ const failure = async (promise) => {
   throw new Error("expected a failure");
 };
 
-for (const inPoint of ["trim", "slip"]) {
-  test(`the fixed test is placed exactly when an In point behaves as "${inPoint}"`, async () => {
-    const fake = createFakePremiere({ inPoint, audioTracks: 2 });
+for (const [inPoint, reverse, more] of [["trim", false, {}], ["slip", false, {}], ["trim", true, {}], ["slip", true, {}],
+  ["trim", false, ONE_BY_ONE], ["slip", false, ONE_BY_ONE]]) {
+  test(`the fixed test is placed exactly: In point "${inPoint}"${reverse ? ", actions in reverse" : ""}${more.room ? ", one by one" : ""}`, async () => {
+    const fake = createFakePremiere({ inPoint, reverse, audioTracks: 2 });
     const steps = [];
-    const result = await handlersFor(fake)("build", fixedPlan(), (step) => steps.push(step));
+    const result = await handlersFor(fake, fakeStorage(), more)("build", fixedPlan(), (step) => steps.push(step));
     const [sequence] = fake.sequences;
     assert.equal(fake.sequences.length, 1);
     assert.deepEqual(placed(sequence, "video"), EXPECTED);
@@ -49,13 +52,15 @@ for (const inPoint of ["trim", "slip"]) {
 }
 
 test("cuts are right when the source already has its own In/Out points, and those stay", async () => {
-  for (const [markIn, markOut] of [[200, 250], [0, 50], [130, 140], [1000, 200000]]) {
-    const fake = createFakePremiere();
-    fake.media[0].marks = { in: BigInt(markIn) * FRAME, out: BigInt(markOut) * FRAME };
-    await handlersFor(fake)("build", fixedPlan(), () => {});
-    assert.deepEqual(placed(fake.sequences[0], "video"), EXPECTED, `marks ${markIn}-${markOut}`);
-    assert.deepEqual(placed(fake.sequences[0], "audio"), EXPECTED);
-    assert.deepEqual(fake.media[0].marks, { in: BigInt(markIn) * FRAME, out: BigInt(markOut) * FRAME });
+  for (const [markIn, markOut] of [[200, 250], [0, 50], [130, 140], [1000, 200000], [0, 199999]]) {
+    for (const inPoint of ["trim", "slip"]) {
+      const fake = createFakePremiere({ inPoint });
+      fake.media[0].marks = { in: BigInt(markIn) * FRAME, out: BigInt(markOut) * FRAME };
+      await handlersFor(fake)("build", fixedPlan(), () => {});
+      assert.deepEqual(placed(fake.sequences[0], "video"), EXPECTED, `marks ${markIn}-${markOut} ${inPoint}`);
+      assert.deepEqual(placed(fake.sequences[0], "audio"), EXPECTED);
+      assert.deepEqual(fake.media[0].marks, { in: BigInt(markIn) * FRAME, out: BigInt(markOut) * FRAME });
+    }
   }
 });
 
@@ -90,16 +95,19 @@ test("a success that changed nothing is noticed, and nothing else is tried inste
     assert.equal(error.details.changed, true);
     assert.equal(error.details.remains.sequence.name, "固定テスト");
     assert.ok(error.details.remains.contents.clips.length > 0);
-    assert.equal(fake.log.filter((line) => line.startsWith(name)).length <= 3, true);
+    assert.equal(fake.log.filter((line) => line.startsWith(name)).length <= 6, true); // Each clip at most once.
   }
 });
 
 test("disabling must take effect on audio too", async () => {
-  const fake = createFakePremiere({ ignore: (action, clip) => action === "disable" && clip.kind === "audio" });
-  const error = await failure(handlersFor(fake)("build", fixedPlan(), () => {}));
-  assert.equal(error.code, "not_applied");
-  assert.match(error.message, /カット 2: 無効にする/);
-  assert.deepEqual(error.details.remains.completed_cuts, [0]);
+  for (const [more, done] of [[{}, []], [ONE_BY_ONE, [0]]]) { // Only the cuts of finished batches are completed.
+    const fake = createFakePremiere({ ignore: (action, clip) => action === "disable" && clip.kind === "audio" });
+    const error = await failure(handlersFor(fake, fakeStorage(), more)("build", fixedPlan(), () => {}));
+    assert.equal(error.code, "not_applied");
+    assert.match(error.message, /無効にする.*カット 2 の A1/);
+    assert.deepEqual(error.details.remains.completed_cuts, done);
+    assert.match(error.details.remains.note, /仮の位置/);
+  }
 });
 
 test("switching the project stops the work, and says what is left", async () => {
@@ -385,12 +393,33 @@ for (const [first, second] of [[2, 1], [1, 2], [3, 0], [0, 2]]) {
   });
 }
 
+test("nothing of a long source is left over behind a shorter one, whatever their order", async () => {
+  const sources = [["long", 9000, 2], ["short", 400, 1], ["middle", 3000, 3], ["marked", 5000, 2]]
+    .map(([id, frames, audioTracks]) => ({ name: `${id}.mov`, id, frames, audioTracks, ...(id === "marked" ? { markIn: 700, markOut: 900 } : {}) }));
+  const cuts = Array.from({ length: 24 }, (_, index) => {
+    const { id } = sources[(index * 7 + (index >> 2)) % 4];
+    const from = (index * 53) % 380;
+    return cut(index, index * 12, from, from + 12, { media_id: id, disabled: index % 5 === 0 });
+  });
+  for (const more of [{}, { room: 90n * SECOND }]) {
+    const fake = createFakePremiere({ sources });
+    await handlersFor(fake, fakeStorage(), more)("build", fixedPlan({ cuts }), () => {});
+    const [sequence] = fake.sequences;
+    for (const lane of ["video0", "audio0", "audio1", "audio2"]) {
+      const wanted = cuts.filter((one) => lane === "video0" || sources.find((source) => source.id === one.media_id).audioTracks > Number(lane[5]));
+      assert.deepEqual(sequence.clips.filter((clip) => clip.kind + clip.track === lane).sort((a, b) => (a.start < b.start ? -1 : 1))
+        .map((clip) => [String(clip.start), String(clip.end), String(clip.in), clip.disabled, clip.media.id]),
+      wanted.map((one) => [one.start, one.end, one.in, one.disabled, one.media_id]), lane);
+    }
+  }
+});
+
 test("audio missing from only the second source is noticed", async () => {
   const fake = createFakePremiere({ sources: TWO(2, 0) });
   const error = await failure(handlersFor(fake)("build", twoPlan({ with_audio: ["source-1", "source-2"] }), () => {}));
   assert.equal(error.code, "audio_missing");
   assert.match(error.message, /カット 2/);
-  assert.deepEqual(error.details.remains.completed_cuts, [0]);
+  assert.deepEqual(error.details.remains.completed_cuts, []);
 });
 
 test("only the last 50 builds are remembered", () => {
@@ -402,4 +431,105 @@ test("only the last 50 builds are remembered", () => {
   assert.equal(ledger.find("r-0"), null);
   assert.equal(ledger.find("r-1").state, "done");
   assert.equal(ledger.find("r-50").state, "done");
+});
+
+// ---------------------------------------------------------------- how much is read while the cuts are placed
+
+const shortCuts = (count) => Array.from({ length: count }, (_, index) => {
+  const from = (index * 37) % 360;
+  return cut(index, index * 15, from, from + 15, { disabled: index % 10 === 9 });
+});
+
+test("the work for one cut does not grow with the number of cuts", async () => {
+  const perCut = {};
+  const handedOver = {};
+  for (const count of [10, 100]) {
+    let reads = 0;
+    let items = 0;
+    const fake = createFakePremiere({ onRead: () => { reads += 1; }, onItems: (some) => { items += some; } });
+    const result = await handlersFor(fake)("build", fixedPlan({ cuts: shortCuts(count) }), () => {});
+    assert.equal(result.completed_cuts.length, count);
+    assert.deepEqual(placed(fake.sequences[0], "video"), shortCuts(count).map((one, index) =>
+      [index * 15, index * 15 + 15, Number(BigInt(one.in) / FRAME), one.disabled]));
+    perCut[count] = reads / count;
+    handedOver[count] = items / count;
+  }
+  assert.ok(handedOver[100] < handedOver[10] * 1.2 && handedOver[100] <= 20, JSON.stringify(handedOver));
+  assert.ok(perCut[100] < perCut[10] * 1.2 && perCut[100] <= 90, JSON.stringify(perCut));
+});
+
+test("a finished cut that disappears is noticed at once", async () => {
+  for (const [lost, words] of [[1, /カット 3: .*カット 3 の映像が V1 に入っていません/], [2, /カット 3: .*2 個から 1 個に減りました/]]) {
+    const fake = createFakePremiere({
+      onTransaction: (_count, label, self) => {
+        if (!label.startsWith("UnCheval: カット 3: 素材を置く")) return;
+        const [sequence] = self.sequences;
+        const gone = sequence.clips.filter((clip) => clip.kind === "video").slice(0, lost);
+        sequence.clips = sequence.clips.filter((clip) => !gone.includes(clip));
+      },
+    });
+    const error = await failure(handlersFor(fake, fakeStorage(), ONE_BY_ONE)("build", fixedPlan(), () => {}));
+    assert.equal(error.code, "not_applied");
+    assert.match(error.message, words);
+    assert.deepEqual(error.details.remains.completed_cuts, [0, 1]);
+  }
+});
+
+test("Premiere is left alone for a moment between the last change and the reading of everything", async () => {
+  for (const ignore of [null, (action) => action === "disable"]) { // Finished, and stopped halfway.
+    const events = [];
+    const fake = createFakePremiere({ ignore, onTransaction: () => events.push("change") });
+    const handle = createHandlers(fake.ppro, fakeStorage(), { sleep: async (ms) => { events.push(ms); }, tries: 2 });
+    await handle("build", fixedPlan(), () => {}).catch(() => {});
+    assert.equal(events.at(-1), 500, JSON.stringify(events.slice(-4)));
+  }
+});
+
+// ---------------------------------------------------------------- cuts are put down behind the program, then moved
+
+test("a cut of the same batch that is damaged in a later step is noticed", async () => {
+  const fake = createFakePremiere({
+    onTransaction: (_count, label, self) => {
+      if (label.includes("無効にする")) self.sequences[0].clips.find((clip) => clip.kind === "video" && clip.start === 0n).end -= FRAME;
+    },
+  });
+  const error = await failure(handlersFor(fake)("build", fixedPlan(), () => {}));
+  assert.equal(error.code, "not_applied");
+  assert.match(error.message, /カット 1 の V1/);
+});
+
+test("cuts from late in a long source go in without coming near the longest sequence Premiere allows", async () => {
+  for (const marks of [null, { in: 1000n * FRAME, out: 190000n * FRAME }]) {
+    let longest = 0n;
+    const measure = (self) => { for (const clip of self.sequences[0].clips) if (clip.end > longest) longest = clip.end; };
+    const fake = createFakePremiere({ inPoint: "trim", onTransaction: (_count, _label, self) => measure(self) }); // 111 minutes.
+    if (marks) fake.media[0].marks = marks;
+    const cuts = Array.from({ length: 14 }, (_, index) => cut(index, index * 20, 199000 - index * 50, 199020 - index * 50));
+    const result = await handlersFor(fake)("build", fixedPlan({ cuts }), () => {});
+    assert.equal(result.completed_cuts.length, 14);
+    for (const kind of ["video", "audio"]) {
+      assert.deepEqual(placed(fake.sequences[0], kind), cuts.map((_, index) => [index * 20, index * 20 + 20, 199000 - index * 50, false]));
+    }
+    assert.ok(longest < 14n * 3600n * SECOND, `${longest / SECOND} seconds`);
+  }
+});
+
+test("a source with In/Out points and of unknown length is refused before anything is made", async () => {
+  const fake = createFakePremiere();
+  fake.media[0].marks = { in: 10n * FRAME, out: 400n * FRAME };
+  fake.media[0].getMedia = async () => { throw new Error("offline"); };
+  const error = await failure(handlersFor(fake)("build", fixedPlan(), () => {}));
+  assert.equal(error.code, "no_duration");
+  assert.equal(error.details.changed, false);
+  assert.equal(fake.sequences.length, 0);
+});
+
+test("a source that starts elsewhere than its In/Out points say stops the build before clips can collide", async () => {
+  const fake = createFakePremiere();
+  fake.media[0].marks = { in: 500n * FRAME, out: 700n * FRAME };
+  fake.media[0].getInPoint = fake.media[0].getOutPoint = async () => ({ ticks: "-101606400000000000" });
+  const error = await failure(handlersFor(fake)("build", fixedPlan(), () => {}));
+  assert.equal(error.code, "no_room");
+  assert.equal(error.details.changed, true);
+  assert.equal(fake.log.some((line) => /^(setIn|setOut|move)/.test(line)), false);
 });
