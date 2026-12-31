@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from uncheval_premiere_mcp_server.timebase import describe_rate, frames_to_ticks, rate_from_reported, ticks_per_frame
+from uncheval_premiere_mcp_server.xmp import read_xmp
 
 MAX_CUTS = 500
 
@@ -54,6 +55,8 @@ class Plan:
     cuts: tuple[Placed, ...]
     project_id: str | None
     fingerprint: str
+    media_names: dict[str, str]
+    with_audio: frozenset[str]  # Sources whose file says it has audio. For the others it is not known.
 
     @property
     def total_frames(self) -> int:
@@ -69,6 +72,7 @@ class Plan:
             "project_id": self.project_id,
             "name": self.name,
             "ticks_per_frame": str(ticks_per_frame(self.rate)),
+            "with_audio": sorted(self.with_audio),
             "cuts": [
                 {
                     "index": placed.index,
@@ -145,5 +149,17 @@ def make_plan(request_id: str, name: str, cuts: list[Cut], project_id: str | Non
         placed.append(Placed(index, cut, position, end))
         position = end
     return Plan(
-        request_id, name, rates[cuts[0].media_id], tuple(placed), project_id, fingerprint(name, cuts, project_id)
+        request_id,
+        name,
+        rates[cuts[0].media_id],
+        tuple(placed),
+        project_id,
+        fingerprint(name, cuts, project_id),
+        media_names={media_id: str(by_id[media_id].get("name")) for media_id in rates},
+        with_audio=frozenset(media_id for media_id in rates if _has_audio(by_id[media_id])),
     )
+
+
+def _has_audio(entry: dict[str, Any]) -> bool:
+    """True if the file's XMP describes audio. False means "not known", not "silent"."""
+    return not {"audio_sample_rate", "audio_channels"}.isdisjoint(read_xmp(entry.get("xmp")))

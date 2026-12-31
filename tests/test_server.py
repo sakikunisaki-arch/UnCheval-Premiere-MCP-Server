@@ -5,6 +5,7 @@ import functools
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -13,7 +14,9 @@ from mcp import Client, ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests.helpers import TOKEN, free_port, panel, settings
+from tests.test_media_info import XMP
 from uncheval_premiere_mcp_server.bridge import Bridge
+from uncheval_premiere_mcp_server.plan import Cut, fingerprint
 from uncheval_premiere_mcp_server.server import create_server
 
 FRAME = 8475667200
@@ -277,6 +280,88 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(answer["remains"]["contents"]["clips"]), 6)
             self.assertTrue((await self.call("premiere_build_sequence", REQUEST))["replayed"])
         self.assertEqual(self.calls.count("build"), 1)
+
+    @with_client
+    async def test_an_uncertain_creation_is_not_built_again(self) -> None:
+        error = {"code": "creation_unknown", "message": "不明", "details": {"uncertain": True}}
+        self.answers["build"] = {"error": error}
+        self.answers["read_sequence"] = {"error": {"code": "sequence_not_found", "message": "ない", "details": {}}}
+        async with self.panel():
+            first = await self.call("premiere_build_sequence", REQUEST)
+            # Even when the panel has lost its record, this server still knows that something may be there.
+            again = await self.call("premiere_build_sequence", REQUEST)
+        self.assertEqual(self.calls.count("build"), 1)
+        self.assertEqual((first["ok"], first["uncertain"], first["code"]), (False, True, "creation_unknown"))
+        self.assertIn("hint", first)
+        self.assertEqual((again["ok"], again["uncertain"], again["replayed"]), (False, True, True))
+        for answer in (first, again):
+            self.assertNotIn("changed", answer)
+
+    @with_client
+    async def test_a_build_that_could_not_be_read_back_is_not_built_again(self) -> None:
+        self.answers["read_sequence"] = {"error": {"code": "unexpected", "message": "読めない", "details": {}}}
+        async with self.panel():
+            self.assertTrue((await self.call("premiere_build_sequence", REQUEST))["uncertain"])
+            self.answers["read_sequence"] = sequence_answer()
+            again = await self.call("premiere_build_sequence", REQUEST)  # The panel has no record any more.
+        self.assertEqual(self.calls.count("build"), 1)
+        self.assertTrue(again["ok"] and again["replayed"] and again["verified"], again)
+
+    @with_client
+    async def test_a_record_without_a_sequence_is_uncertain_and_looked_up_by_name(self) -> None:
+        asked = []
+
+        async def read(_socket, params):
+            asked.append(params)
+            return sequence_answer()
+
+        cuts = [Cut(**cut) for cut in CUTS]
+        record = {"fingerprint": fingerprint("固定テスト", cuts, None), "sequence_name": "固定テスト"}
+        self.answers["read_sequence"] = read
+        async with self.panel():
+            for index, state in enumerate(("uncertain", "interrupted", "failed")):
+                with self.subTest(state):
+                    self.answers["find_build"] = {"record": record | {"state": state}}
+                    answer = await self.call("premiere_build_sequence", REQUEST | {"request_id": f"u-{index}"})
+                    self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+                    self.assertEqual(answer["code"], f"previously_{state}")
+                    self.assertNotIn("changed", answer)
+                    self.assertEqual(answer["remains"]["contents"]["total_frames"], 180)
+                    self.assertTrue(answer["remains"]["found_by_name"])
+        self.assertEqual(asked, [{"name": "固定テスト", "id": None}] * 3)
+        self.assertNotIn("build", self.calls)
+
+    @with_client
+    async def test_missing_audio_is_a_failure_when_the_source_has_audio(self) -> None:
+        def silent(sequence):
+            sequence["clips"] = [clip for clip in sequence["clips"] if clip["kind"] == "video"]
+
+        self.answers["read_sequence"] = sequence_answer(silent)
+        self.answers["list_media"] = media_answer(xmp=XMP)
+        async with self.panel():
+            answer = await self.call("premiere_build_sequence", REQUEST)
+        self.assertEqual((answer["ok"], answer["verified"]), (False, False))
+        self.assertEqual(len([line for line in answer["differences"] if "has audio" in line]), 3, answer)
+
+    @with_client
+    async def test_no_audio_and_no_knowledge_about_it_is_said_to_be_unconfirmed(self) -> None:
+        def silent(sequence):
+            sequence["clips"] = [clip for clip in sequence["clips"] if clip["kind"] == "video"]
+
+        without = re.sub(r'xmpDM:audio\w+="[^"]*"', "", XMP)
+        async with self.panel():
+            for index, xmp in enumerate((None, without)):
+                self.answers["read_sequence"] = sequence_answer(silent)
+                self.answers["list_media"] = media_answer(xmp=xmp)
+                request = REQUEST | {"request_id": f"a-{index}"}
+                answer = await self.call("premiere_build_sequence", request)
+                self.assertTrue(answer["ok"], answer)
+                self.assertIn("音声は未確認", answer["unconfirmed"][0])
+                self.assertIn("a.mov", answer["unconfirmed"][0])
+                again = await self.call("premiere_build_sequence", request)
+                self.assertEqual(again["unconfirmed"], answer["unconfirmed"])
+            self.answers["read_sequence"] = sequence_answer()
+            self.assertNotIn("unconfirmed", await self.call("premiere_build_sequence", REQUEST))
 
 
 class StdioTests(unittest.IsolatedAsyncioTestCase):

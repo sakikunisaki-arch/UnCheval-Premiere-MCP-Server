@@ -4,6 +4,9 @@
 //  * An overwrite puts down the source's In..Out section and wipes out what lies under it.
 //  * Setting an In point trims: the clip's start moves too (option inPoint: "trim"), or stays (option "slip").
 //  * Track items become invalid at every change. Actions can only be made inside lockedAccess.
+//  * Creating a sequence can fail before or after the sequence is there (options onCreate and afterCreate), and
+//    the list of sequences can fail or be incomplete (option onList).
+//  * Each source brings its own number of audio tracks (audioTracks of the source, or else of the options).
 "use strict";
 
 const SECOND = 254016000000n;
@@ -13,7 +16,8 @@ let counter = 0;
 const newId = (prefix) => `${prefix}-${(counter += 1)}`;
 
 function createFakePremiere(options = {}) {
-  const settings = { inPoint: "trim", audioTracks: 1, onTransaction: null, ignore: null, onCreate: null, ...options };
+  const settings = { inPoint: "trim", audioTracks: 1, onTransaction: null, ignore: null, onCreate: null,
+    afterCreate: null, onList: null, ...options };
   const log = [];
   const sequences = [];
   let locked = false;
@@ -33,8 +37,9 @@ function createFakePremiere(options = {}) {
   };
 
   class Media {
-    constructor({ name, frames, id = newId("media"), fps = 29.97, start = 0n, xmp = "", markIn = 0, markOut = frames }) {
-      Object.assign(this, { name, id, fps, xmp, length: BigInt(frames) * FRAME });
+    constructor({ name, frames, id = newId("media"), fps = 29.97, start = 0n, xmp = "", markIn = 0, markOut = frames,
+      audioTracks = settings.audioTracks }) {
+      Object.assign(this, { name, id, fps, xmp, audioTracks, length: BigInt(frames) * FRAME });
       this.startTicks = BigInt(start) * FRAME;
       this.marks = { in: BigInt(markIn) * FRAME, out: BigInt(markOut) * FRAME };
     }
@@ -119,7 +124,7 @@ function createFakePremiere(options = {}) {
     async getAudioTrack(index) { return this.track("audio", index); }
     overwrite(media, start) {
       const end = start + media.marks.out - media.marks.in;
-      const lanes = [["video", 0], ...Array.from({ length: settings.audioTracks }, (_, track) => ["audio", track])];
+      const lanes = [["video", 0], ...Array.from({ length: media.audioTracks }, (_, track) => ["audio", track])];
       for (const [kind, track] of lanes) {
         this.clips = this.clips.flatMap((clip) => {
           if (clip.kind !== kind || clip.track !== track || clip.end <= start || clip.start >= end) return [clip];
@@ -134,19 +139,19 @@ function createFakePremiere(options = {}) {
   }
 
   class Project {
-    constructor(name, items) {
-      Object.assign(this, { name, id: newId("project"), root: new Folder("root", items) });
+    constructor(name, items, own = []) {
+      Object.assign(this, { name, id: newId("project"), root: new Folder("root", items), sequences: own });
     }
     get guid() { return { toString: () => this.id }; }
     async getRootItem() { return this.root; }
-    async getSequences() { return [...sequences]; }
-    async getActiveSequence() { return sequences[sequences.length - 1] || null; }
+    async getSequences() { return settings.onList ? settings.onList([...this.sequences]) : [...this.sequences]; }
+    async getActiveSequence() { return this.sequences[this.sequences.length - 1] || null; }
     async createSequenceFromMedia(name, clips) {
       if (settings.onCreate) settings.onCreate();
       const sequence = new Sequence(name);
       sequence.overwrite(clips[0], 0n);
-      sequences.push(sequence);
-      return sequence;
+      this.sequences.push(sequence);
+      return settings.afterCreate ? settings.afterCreate(sequence) : sequence;
     }
     lockedAccess(callback) {
       locked = true;
@@ -160,13 +165,14 @@ function createFakePremiere(options = {}) {
       log.push(`— ${label}`);
       if (settings.onTransaction) settings.onTransaction(transactions, label, fake);
       for (const item of actions) item.run();
-      for (const sequence of sequences) sequence.version += 1;
+      for (const sequence of this.sequences) sequence.version += 1;
       return true;
     }
   }
 
-  const media = options.media || [new Media({ name: "長い素材.mov", frames: 200000, id: "source-1" })];
-  const project = new Project("テスト", [new Folder("撮影", media.slice(0, 1)), ...media.slice(1)]);
+  const media = (options.sources || [{ name: "長い素材.mov", frames: 200000, id: "source-1" }])
+    .map((source) => new Media(source));
+  const project = new Project("テスト", [new Folder("撮影", media.slice(0, 1)), ...media.slice(1)], sequences);
   const fake = { log, sequences, project, media, active: project, settings, Sequence, Media, Project };
 
   fake.ppro = {

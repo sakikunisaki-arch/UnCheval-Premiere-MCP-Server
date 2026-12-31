@@ -2,8 +2,12 @@
 
     uv run python tests/verify_premiere.py build     create the sequence and check it
     uv run python tests/verify_premiere.py reopen    check it again after saving, closing and opening the project
+    uv run python tests/verify_premiere.py two       cuts from two sources, for example with different audio
+    uv run python tests/verify_premiere.py many 50   how long 50 (or 100) cuts take
+    uv run python tests/verify_premiere.py cutoff    the connection is cut while the cuts are being placed
+    uv run python tests/verify_premiere.py switch    another project is opened while the cuts are being placed
 
-Everything read is kept in verify_build.json and verify_reopen.json (project and file names included).
+Everything read is kept in verify_<step>.json (project and file names included).
 """
 
 from __future__ import annotations
@@ -38,6 +42,14 @@ CUTS = [
 # Written down by hand and not calculated by the code under test: start, end, source in, source out, disabled.
 EXPECTED = [(0, 60, 100, 160, False), (60, 150, 300, 390, True), (150, 180, 120, 150, False)]
 EXPECTED_MARKERS = [(60, "無効カット", "言い直しのため除外")]
+# The same for two sources: the number of the source, start, end, source in, source out, disabled.
+TWO = [
+    (0, 0, 60, 100, 160, False),
+    (1, 60, 150, 300, 390, True),
+    (0, 150, 180, 120, 150, False),
+    (1, 180, 200, 10, 30, False),
+]
+LONG = 15  # Frames of each cut in the tests with many cuts.
 CLIP_FIELDS = ("start_frame", "end_frame", "source_in_frame", "source_out_frame", "disabled")
 
 
@@ -116,7 +128,7 @@ async def all_media(session: ClientSession) -> list[dict[str, Any]]:
             return media
 
 
-def choose(media: list[dict[str, Any]]) -> dict[str, Any]:
+def usable_media(media: list[dict[str, Any]]) -> list[dict[str, Any]]:
     usable = [
         entry
         for entry in media
@@ -124,11 +136,27 @@ def choose(media: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     if not usable:
         raise Stop("29.97fps で 390 フレーム（約 13 秒）以上の素材が、プロジェクトにありません。")
+    return usable
+
+
+def show_choices(usable: list[dict[str, Any]]) -> None:
+    for number, entry in enumerate(usable, 1):
+        print(
+            f"  {number}: {entry['name']}  ({entry['duration_frames']} フレーム, {entry['timecode_mode']}, "
+            f"音声 {entry['audio']['channels']})"
+        )
+
+
+def choose(media: list[dict[str, Any]]) -> dict[str, Any]:
+    usable = usable_media(media)
     if len(usable) == 1:
         return usable[0]
-    for number, entry in enumerate(usable, 1):
-        print(f"  {number}: {entry['name']}  ({entry['duration_frames']} フレーム, {entry['timecode_mode']})")
-    answer = input("テストに使う素材の番号を入れて Enter を押してください: ").strip()
+    show_choices(usable)
+    return ask(usable, "テストに使う素材の番号")
+
+
+def ask(usable: list[dict[str, Any]], what: str) -> dict[str, Any]:
+    answer = input(f"{what}を入れて Enter を押してください: ").strip()
     if not (answer.isascii() and answer.isdigit() and 1 <= int(answer) <= len(usable)):
         raise Stop("番号が正しくありません。")
     return usable[int(answer) - 1]
@@ -138,7 +166,7 @@ def save(name: str, content: dict[str, Any]) -> None:
     (ROOT / name).write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def show_failed_build(answer: dict[str, Any]) -> None:
+def show_failed_build(answer: dict[str, Any], step: str = "build") -> None:
     print(f"  [不合格] 配置\n           理由: {answer['error']}")
     for difference in answer.get("differences", []):
         print(f"           {difference}")
@@ -148,7 +176,12 @@ def show_failed_build(answer: dict[str, Any]) -> None:
         print(f"           止まった所: {remains.get('step')} / 残ったシーケンス: {sequence.get('name') or 'なし'}")
     if answer.get("uncertain"):
         print("           途中で切れたため、シーケンスが残っているかもしれません。Premiere で確かめてください。")
-    print("\n詳しい内容は verify_build.json にあります。別の方法では作り直していません。")
+    print(f"\n詳しい内容は verify_{step}.json にあります。別の方法では作り直していません。")
+
+
+def show_unconfirmed(answer: dict[str, Any]) -> None:
+    for note in answer.get("unconfirmed", []):
+        print(f"  [未確認] {note}")
 
 
 async def build(session: ClientSession) -> int:
@@ -190,6 +223,7 @@ async def build(session: ClientSession) -> int:
         raise Stop(f"読み戻せません: {read['error']}")
     save("verify_build.json", state | {"read": read})
     check_sequence(report, read)
+    show_unconfirmed(answer)
     again = await call(session, "premiere_build_sequence", request)
     report.check(
         "同じ request_id の再送で二重に作らない", bool(again.get("replayed") and again["ok"]), again.get("error")
@@ -233,6 +267,140 @@ async def reopen(session: ClientSession) -> int:
     return finish(report, "次は手順書の「目で見る確認」に進んでください。")
 
 
+def new_request(label: str, cuts: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "request_id": f"verify-{uuid.uuid4().hex}",
+        "sequence_name": f"UnCheval{label}_{datetime.now():%Y%m%d_%H%M%S}",
+        "cuts": cuts,
+    }
+
+
+def many_cuts(source: dict[str, Any], count: int) -> list[dict[str, Any]]:
+    """Short cuts from all over the first 390 frames; every tenth one is disabled."""
+    starts = [(index * 37) % 360 for index in range(count)]
+    return [
+        {"media_id": source["media_id"], "in_frame": start, "out_frame": start + LONG, "disabled": index % 10 == 9}
+        for index, start in enumerate(starts)
+    ]
+
+
+async def two(session: ClientSession) -> int:
+    report = Report()
+    await connected(session)
+    usable = usable_media(await all_media(session))
+    if len(usable) < 2:
+        raise Stop("29.97fps で 390 フレーム以上の素材を、プロジェクトに 2 つ入れてください。")
+    show_choices(usable)
+    sources = [ask(usable, f"{number} 本目の素材の番号") for number in (1, 2)]
+    if sources[0]["media_id"] == sources[1]["media_id"]:
+        raise Stop("違う素材を 2 つ選んでください。")
+    request = new_request(
+        "2素材テスト",
+        [
+            {"media_id": sources[which]["media_id"], "in_frame": start, "out_frame": end, "disabled": disabled}
+            for which, _, _, start, end, disabled in TWO
+        ],
+    )
+    print(f"\nシーケンス「{request['sequence_name']}」を作っています。終わるまで Premiere を操作しないでください…")
+    answer = await call(session, "premiere_build_sequence", request)
+    save("verify_two.json", {"sources": sources, "request": request, "answer": answer})
+    if not answer["ok"]:
+        show_failed_build(answer, "two")
+        return 1
+    read = await call(session, "premiere_read_sequence", {"sequence_id": answer["sequence"]["sequence_id"]})
+    if not read["ok"]:
+        raise Stop(f"読み戻せません: {read['error']}")
+    save("verify_two.json", {"sources": sources, "request": request, "answer": answer, "read": read})
+    ids = [source["media_id"] for source in sources]
+
+    def found(track: str) -> list[tuple[Any, ...]]:
+        clips = [clip for clip in read["clips"] if clip["track"] == track]
+        return [(ids.index(c["media_id"]), *(c[key] for key in CLIP_FIELDS)) for c in clips if c["media_id"] in ids]
+
+    print("\n読み戻した結果")
+    report.check("映像 4 カットの素材・位置・区間・無効状態（V1）", found("V1") == TWO, found("V1"))
+    report.check("総尺 200 フレーム", read["total_frames"] == 200, read["total_frames"])
+    tracks = sorted({clip["track"] for clip in read["clips"] if clip["track"].startswith("A")})
+    for which in range(len(sources)):
+        mine = [track for track in tracks if any(row[0] == which for row in found(track))]
+        if not mine:  # The build would have failed if the file said that it has audio. See show_unconfirmed.
+            continue
+        rows_wanted = [row for row in TWO if row[0] == which]
+        good = all([row for row in found(track) if row[0] == which] == rows_wanted for track in mine)
+        report.check(f"{which + 1} 本目の音声の位置・区間・無効状態（{len(mine)} 本）", good, [found(t) for t in mine])
+    show_unconfirmed(answer)
+    return finish(report, "Premiere で開き、2 つの素材の音がそれぞれ正しく鳴るかも確かめてください。")
+
+
+async def many(session: ClientSession, count: int) -> int:
+    report = Report()
+    await connected(session)
+    source = choose(await all_media(session))
+    request = new_request(f"{count}カットテスト", many_cuts(source, count))
+    print(f"{count} カットを並べています。終わるまで Premiere を操作しないでください…")
+    began = time.monotonic()
+    answer = await call(session, "premiere_build_sequence", request)
+    seconds = time.monotonic() - began
+    save(f"verify_many_{count}.json", {"seconds": seconds, "request": request, "answer": answer})
+    if not answer["ok"]:
+        show_failed_build(answer, f"many_{count}")
+        print(f"止まるまでの時間: {seconds:.1f} 秒")
+        return 1
+    done = answer["sequence"]
+    report.check(f"映像 {count} カット", done["video_clips"] == count, done["video_clips"])
+    report.check(f"総尺 {count * LONG} フレーム", done["total_frames"] == count * LONG, done["total_frames"])
+    show_unconfirmed(answer)
+    print(f"  所要時間（配置と照合）: {seconds:.1f} 秒（1 カットあたり {seconds / count:.2f} 秒）")
+    return finish(report, "所要時間を結果表に書いてください。")
+
+
+async def cutoff(session: ClientSession) -> int:
+    report = Report()
+    await connected(session)
+    request = new_request("切断テスト", many_cuts(choose(await all_media(session)), 100))
+    print("100 カットを並べ始めました。\n★ いますぐ、Premiere のパネルで「再接続」を 1 回だけ押してください。")
+    lost = await call(session, "premiere_build_sequence", request)
+    if lost["ok"]:
+        print("  [未検証] 接続が切れる前に、配置が終わりました。もう一度実行し、早めに押してください。")
+        return 1
+    report.check("切れたときに「不明」と返す", bool(lost.get("uncertain")) and "changed" not in lost, lost)
+    print("つながり直して、配置が終わるのを待っています（最大 10 分）…")
+    ends = time.monotonic() + 600
+    again = lost
+    while time.monotonic() < ends:
+        again = await call(session, "premiere_build_sequence", request)
+        if again.get("code") not in ("still_running", "not_connected", "connection_lost"):
+            break
+        await asyncio.sleep(1)
+    save("verify_cutoff.json", {"request": request, "lost": lost, "again": again})
+    report.check("同じ request_id の再送で、最初の結果が返る", bool(again["ok"] and again.get("replayed")), again)
+    read = await call(session, "premiere_read_sequence", {"sequence_name": request["sequence_name"]})
+    report.check("同じ名前のシーケンスが 1 本だけある", read["ok"], read.get("error"))
+    return finish(report, "")
+
+
+async def switch(session: ClientSession) -> int:
+    report = Report()
+    status = await connected(session)
+    request = new_request("切り替えテスト", many_cuts(choose(await all_media(session)), 100))
+    print("100 カットを並べ始めました。\n★ いますぐ、Premiere でもう 1 つのプロジェクトに切り替えてください。")
+    answer = await call(session, "premiere_build_sequence", request)
+    save("verify_switch.json", {"status": status, "request": request, "answer": answer})
+    if answer["ok"]:
+        print("  [未検証] 切り替わる前に、配置が終わりました。もう一度実行し、早めに切り替えてください。")
+        return 1
+    report.check("切り替わったことを理由に止まる", answer.get("code") == "project_changed", answer["error"])
+    remains = answer.get("remains") or {}
+    name = (remains.get("sequence") or {}).get("name")
+    report.check("残ったシーケンスの名前を返す", name == request["sequence_name"], remains)
+    print(f"  終わっていたカット: {len(remains.get('completed_cuts') or [])} / 100")
+    other = await call(session, "premiere_read_sequence", {"sequence_name": request["sequence_name"]})
+    report.check(
+        "切り替えた先のプロジェクトには作っていない", other.get("code") == "sequence_not_found", other.get("error")
+    )
+    return finish(report, "元のプロジェクトに戻り、作りかけのシーケンスを確かめてから、手で消してください。")
+
+
 def finish(report: Report, next_step: str) -> int:
     if report.failed:
         print(f"\n不合格の項目が {report.failed} 件あります。この画面の内容を、そのまま記録してください。")
@@ -241,14 +409,17 @@ def finish(report: Report, next_step: str) -> int:
     return 0
 
 
-async def main(step: str) -> int:
+async def main(step: str, count: int) -> int:
     server = StdioServerParameters(
         command=sys.executable, args=["-m", "uncheval_premiere_mcp_server"], env=dict(os.environ)
     )
     async with stdio_client(server) as streams, ClientSession(*streams) as session:
         await session.initialize()
         try:
-            return await (build if step == "build" else reopen)(session)
+            if step == "many":
+                return await many(session, count)
+            steps = {"build": build, "reopen": reopen, "two": two, "cutoff": cutoff, "switch": switch}
+            return await steps[step](session)
         except Stop as exc:
             print(f"\n中止: {exc}")
             return 1
@@ -258,5 +429,7 @@ if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # A Windows console may lack a character of a file name.
     parser = argparse.ArgumentParser(description="Premiere の実機で固定テストを行います。")
-    parser.add_argument("step", choices=("build", "reopen"))
-    raise SystemExit(asyncio.run(main(parser.parse_args().step)))
+    parser.add_argument("step", choices=("build", "reopen", "two", "many", "cutoff", "switch"))
+    parser.add_argument("count", nargs="?", type=int, default=50, choices=range(1, 501), metavar="カット数")
+    options = parser.parse_args()
+    raise SystemExit(asyncio.run(main(options.step, options.count)))

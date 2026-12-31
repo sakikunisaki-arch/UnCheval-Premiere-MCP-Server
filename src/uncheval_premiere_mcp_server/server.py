@@ -18,7 +18,13 @@ from pydantic import WithJsonSchema
 from uncheval_premiere_mcp_server import __version__
 from uncheval_premiere_mcp_server.bridge import Bridge, BridgeError, ListenError, NotConnected, PanelError
 from uncheval_premiere_mcp_server.plan import Cut, Plan, PlanError, check_request, cuts_schema, fingerprint, make_plan
-from uncheval_premiere_mcp_server.readback import describe_media, describe_sequence, differences, summarize
+from uncheval_premiere_mcp_server.readback import (
+    describe_media,
+    describe_sequence,
+    differences,
+    summarize,
+    unconfirmed,
+)
 from uncheval_premiere_mcp_server.settings import HOST, Settings, SettingsError, load_settings
 
 # Never write logs to stdout because MCP stdio transport uses stdout exclusively for JSON-RPC.
@@ -40,6 +46,7 @@ SERVER_INSTRUCTIONS = (
     "(4) premiere_read_sequence shows what is really there. "
     "If 'uncertain' is true, do not start a new build: read the sequence first, or send the same request_id again, "
     "which never builds twice. If ok is false, tell the user the 'error' and what 'remains' in the project. "
+    "If 'unconfirmed' is there, tell the user what could not be checked. "
     "A value of '取得不可' means that Premiere does not provide it; do not guess it. '未設定' means not set."
 )
 
@@ -48,6 +55,7 @@ SERVER_INSTRUCTIONS = (
 class _Known:
     fingerprint: str
     answer: dict[str, Any] | None = None  # None: the outcome is not known here; the panel has to be asked.
+    record: dict[str, Any] | None = None  # What the panel said, in case it loses its own record of the build.
 
 
 def _error(exc: Exception, **more: Any) -> dict[str, Any]:
@@ -162,6 +170,8 @@ class Tools:
             tried_before = known is not None
             try:
                 record = (await self.bridge.request("find_build", {"request_id": request_id})).get("record")
+                if not record and known and known.record:
+                    record = known.record | {"fingerprint": content, "sequence_name": sequence_name}
                 if record:
                     tried_before = True
                     return await self._resume(request_id, content, sequence_name, cuts, project_id, record)
@@ -186,7 +196,8 @@ class Tools:
                 del self._builds[plan.request_id]  # Nothing was created, so the ID is free again.
                 return _error(exc, changed=False)
             if "remains" not in exc.details:
-                return _error(exc, uncertain=True)
+                self._builds[plan.request_id].record = {"state": "uncertain", "outcome": {"message": str(exc)}}
+                return _error(exc, uncertain=True, hint=_uncertain_hint(plan.name))
             answer = _error(exc, changed=True, remains=_describe_remains(exc.details))
             answer.pop("details", None)
             self._builds[plan.request_id].answer = answer
@@ -195,14 +206,8 @@ class Tools:
             if not exc.uncertain:  # Not connected any more before the request was sent.
                 del self._builds[plan.request_id]
                 return _error(exc, changed=False)
-            return _error(
-                exc,
-                hint=(
-                    f"The sequence '{plan.name}' may be there, complete or in part. Read it with "
-                    "premiere_read_sequence after the panel has reconnected, then decide. Sending the same "
-                    "request_id again is safe: it returns the outcome and does not build twice."
-                ),
-            )
+            return _error(exc, hint=_uncertain_hint(plan.name))
+        self._builds[plan.request_id].record = {"state": "done", "sequence_id": result["sequence_id"]}
         return await self._verify(plan, result["sequence_id"])
 
     async def _verify(self, plan: Plan, sequence_id: str) -> dict[str, Any]:
@@ -224,6 +229,9 @@ class Tools:
                 "differences": found[:MAX_DIFFERENCES],
                 "difference_count": len(found),
             }
+        doubts = unconfirmed(plan, answer)
+        if doubts:
+            outcome["unconfirmed"] = doubts
         self._builds[plan.request_id] = _Known(plan.fingerprint, outcome)
         return outcome
 
@@ -243,24 +251,26 @@ class Tools:
                 "error": "Premiere is still working on this request. Wait, then send the same request_id again.",
             }
         contents, problem = None, None
-        if sequence_id:
-            try:
-                contents = await self._read(None, sequence_id)
-            except PanelError as exc:
-                problem = str(exc)
+        try:
+            # Without an ID nobody saw the sequence being made. One of that name may still come from this request.
+            contents = await self._read(None if sequence_id else name, sequence_id)
+        except PanelError as exc:
+            problem = str(exc)
         if state == "done" and contents:
             media = (await self.bridge.request("list_media", {"ids": sorted({cut.media_id for cut in cuts})}))["media"]
             plan = make_plan(request_id, name, cuts, project_id, media)
             return (await self._verify(plan, sequence_id)) | {"replayed": True}
+        reason = (record.get("outcome") or {}).get("message", "no reason stored")
         errors = {
             "done": "This request was completed before, but its sequence cannot be read in the open project.",
-            "failed": f"This request failed before: {(record.get('outcome') or {}).get('message', 'no reason stored')}",
+            "failed": f"This request failed before: {reason}",
+            "uncertain": f"It is not known whether this request created its sequence: {reason}",
             "interrupted": "This request was interrupted, because the panel was closed or reloaded.",
         }
         answer: dict[str, Any] = {
             "ok": False,
             "replayed": True,
-            "changed": True,
+            **({"changed": True} if sequence_id else {"uncertain": True}),
             "code": f"previously_{state}",
             "error": errors.get(str(state), "The outcome of this request is not known."),
             "remains": {
@@ -271,6 +281,9 @@ class Tools:
             "hint": "It was not built again. Check the sequence in Premiere, delete it if it is not wanted, "
             "and use a new request_id.",
         }
+        if contents and not sequence_id:
+            answer["remains"] |= {"sequence_id": contents["sequence"]["id"], "found_by_name": True}
+            answer["hint"] += " Only the name of this sequence matches; somebody else may have made it."
         if problem:
             answer["remains"]["contents_error"] = problem
         return answer
@@ -285,6 +298,14 @@ class Tools:
 
     async def _read(self, name: str | None, sequence_id: str | None) -> dict[str, Any]:
         return await self.bridge.request("read_sequence", {"name": name, "id": sequence_id})
+
+
+def _uncertain_hint(name: str) -> str:
+    return (
+        f"The sequence '{name}' may be there, complete or in part. Read it with premiere_read_sequence while the panel "
+        "is connected, then decide. Sending the same request_id again is safe: it returns the outcome and does not "
+        "build twice."
+    )
 
 
 def _describe_remains(details: dict[str, Any]) -> dict[str, Any]:

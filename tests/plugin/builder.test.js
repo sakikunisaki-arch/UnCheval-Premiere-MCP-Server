@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createHandlers } = require("../../plugin/src/handlers.js");
+const { createLedger } = require("../../plugin/src/ledger.js");
 const { FRAME, createFakePremiere, fakeStorage } = require("./fake_premiere.js");
 
 const ticks = (frames) => String(BigInt(frames) * FRAME);
@@ -183,4 +184,181 @@ test("reading without a name takes the active sequence, and an ambiguous name is
   fake.sequences.push(new fake.Sequence("固定テスト"));
   assert.equal((await failure(handle("read_sequence", { name: "固定テスト" }))).code, "sequence_ambiguous");
   assert.equal((await failure(handle("read_sequence", { name: "ない" }))).code, "sequence_not_found");
+});
+
+// ---------------------------------------------------------------- failures after Premiere was asked to create
+
+/** Premiere has been asked to create the sequence, and from then on its list of sequences cannot be read. */
+const blindAfterCreate = (more = {}) => {
+  let asked = false;
+  return createFakePremiere({
+    onCreate: () => { asked = true; },
+    onList: (list) => { if (asked) throw new Error("list failed"); return list; },
+    ...more,
+  });
+};
+const assertUncertain = async (fake, handle, storage, error) => {
+  assert.equal(error.details.uncertain, true);
+  assert.equal("changed" in error.details, false, "it must not claim to know whether something changed");
+  assert.equal((await handle("find_build", { request_id: "fixed-1" })).record.state, "uncertain");
+  const count = fake.sequences.length;
+  for (const panel of [handle, handlersFor(fake, storage)]) { // The second one is the panel after a reload.
+    assert.equal((await failure(panel("build", fixedPlan(), () => {}))).code, "request_id_used");
+  }
+  assert.equal(fake.sequences.length, count);
+};
+
+test("a failed creation is uncertain when the project cannot be read afterwards, and is never repeated", async () => {
+  const fake = blindAfterCreate({ afterCreate: () => { throw new Error("creation failed"); } });
+  const storage = fakeStorage();
+  const handle = handlersFor(fake, storage);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.code, "creation_unknown");
+  assert.match(error.message, /creation failed.*list failed/);
+  assert.equal(fake.sequences.length, 1); // It is there, although nobody could see it.
+  await assertUncertain(fake, handle, storage, error);
+});
+
+test("a list without the sequences known before proves nothing", async () => {
+  let asked = false;
+  const fake = createFakePremiere({
+    onCreate: () => { asked = true; throw new Error("creation failed"); },
+    onList: (list) => (asked ? [] : list),
+  });
+  fake.sequences.push(new fake.Sequence("本編"));
+  const storage = fakeStorage();
+  const handle = handlersFor(fake, storage);
+  await assertUncertain(fake, handle, storage, await failure(handle("build", fixedPlan(), () => {})));
+});
+
+test("a project switched during a failed creation leaves the outcome uncertain", async () => {
+  const fake = createFakePremiere({
+    onCreate: () => { fake.active = new fake.Project("別のプロジェクト", []); throw new Error("creation failed"); },
+  });
+  const storage = fakeStorage();
+  const handle = handlersFor(fake, storage);
+  await assertUncertain(fake, handle, storage, await failure(handle("build", fixedPlan(), () => {})));
+});
+
+test("an existing sequence returned as the new one is not reported as unchanged", async () => {
+  const fake = createFakePremiere({ onCreate: () => {}, afterCreate: () => { fake.sequences.pop(); return fake.sequences[0]; } });
+  fake.sequences.push(new fake.Sequence("本編"));
+  const storage = fakeStorage();
+  const handle = handlersFor(fake, storage);
+  await assertUncertain(fake, handle, storage, await failure(handle("build", fixedPlan(), () => {})));
+  assert.equal(fake.sequences[0].clips.length, 0);
+});
+
+test("a sequence that turns up after a failed creation is reported as left over", async () => {
+  let made = null;
+  let reads = 0;
+  const fake = createFakePremiere({
+    afterCreate: (sequence) => { made = sequence; throw new Error("creation failed"); },
+    onList: (list) => (made && (reads += 1) < 2 ? list.filter((sequence) => sequence !== made) : list),
+  });
+  const handle = handlersFor(fake);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.details.changed, true);
+  assert.equal(error.details.remains.sequence.id, made.id);
+  assert.equal((await handle("find_build", { request_id: "fixed-1" })).record.sequence_id, made.id);
+});
+
+test("a creation that failed for certain changes nothing, and the request_id is free again", async () => {
+  let broken = true;
+  const fake = createFakePremiere({ onCreate: () => { if (broken) throw new Error("creation failed"); } });
+  fake.sequences.push(new fake.Sequence("本編"));
+  const handle = handlersFor(fake);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.code, "action_failed");
+  assert.equal(error.details.changed, false);
+  assert.equal((await handle("find_build", { request_id: "fixed-1" })).record, null);
+  broken = false;
+  assert.deepEqual((await handle("build", fixedPlan(), () => {})).completed_cuts, [0, 1, 2]);
+});
+
+test("a failure before Premiere is asked to create still changes nothing", async () => {
+  const fake = createFakePremiere({ onList: () => { throw new Error("list failed"); } });
+  const handle = handlersFor(fake);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.details.changed, false);
+  assert.equal((await handle("find_build", { request_id: "fixed-1" })).record, null);
+});
+
+test("a record that cannot be written after the creation blocks neither the answer nor later work", async () => {
+  let full = false;
+  const values = fakeStorage();
+  const storage = { getItem: values.getItem, setItem: (key, value) => { if (full) throw new Error("quota"); values.setItem(key, value); } };
+  const fake = createFakePremiere({ onCreate: () => { full = true; } });
+  const handle = handlersFor(fake, storage);
+  const error = await failure(handle("build", fixedPlan(), () => {}));
+  assert.equal(error.details.changed, true);
+  assert.equal(error.details.remains.sequence.name, "固定テスト");
+  assert.equal((await handle("find_build", { request_id: "fixed-1" })).record.state, "interrupted");
+  full = false;
+  fake.settings.onCreate = null;
+  assert.ok(await handle("build", fixedPlan({ request_id: "second", name: "二本目" }), () => {}));
+  assert.equal(fake.sequences.length, 2);
+});
+
+// ---------------------------------------------------------------- audio
+
+test("a source that has audio must bring at least one audio clip", async () => {
+  const fake = createFakePremiere({ audioTracks: 0 });
+  const error = await failure(handlersFor(fake)("build", fixedPlan({ with_audio: ["source-1"] }), () => {}));
+  assert.equal(error.code, "audio_missing");
+  assert.equal(error.details.changed, true);
+  // Without that knowledge the panel cannot tell; the server says so in its answer.
+  const other = createFakePremiere({ audioTracks: 0 });
+  assert.deepEqual((await handlersFor(other)("build", fixedPlan({ with_audio: [] }), () => {})).completed_cuts, [0, 1, 2]);
+});
+
+const TWO = (first, second) => [
+  { name: "a.mov", frames: 5000, id: "source-1", audioTracks: first },
+  { name: "b.mov", frames: 3000, id: "source-2", audioTracks: second },
+];
+const twoPlan = (more = {}) => fixedPlan({
+  cuts: [
+    cut(0, 0, 100, 160),
+    cut(1, 60, 300, 390, { media_id: "source-2", disabled: true }),
+    cut(2, 150, 120, 150),
+    cut(3, 180, 10, 30, { media_id: "source-2" }),
+  ], ...more,
+});
+
+for (const [first, second] of [[2, 1], [1, 2], [3, 0], [0, 2]]) {
+  test(`two sources with ${first} and ${second} audio tracks are placed exactly`, async () => {
+    const fake = createFakePremiere({ sources: TWO(first, second) });
+    const withAudio = [first && "source-1", second && "source-2"].filter(Boolean);
+    const result = await handlersFor(fake)("build", twoPlan({ with_audio: withAudio }), () => {});
+    assert.deepEqual(result.completed_cuts, [0, 1, 2, 3]);
+    const [sequence] = fake.sequences;
+    const rows = [[0, 60, 100, false, "source-1"], [60, 150, 300, true, "source-2"], [150, 180, 120, false, "source-1"], [180, 200, 10, false, "source-2"]];
+    const found = (kind, track) => sequence.clips.filter((clip) => clip.kind === kind && clip.track === track)
+      .sort((a, b) => (a.start < b.start ? -1 : 1))
+      .map((clip) => [Number(clip.start / FRAME), Number(clip.end / FRAME), Number(clip.in / FRAME), clip.disabled, clip.media.id]);
+    assert.deepEqual(found("video", 0), rows);
+    for (let track = 0; track < 3; track += 1) {
+      const wanted = rows.filter((row) => (row[4] === "source-1" ? first : second) > track);
+      assert.deepEqual(found("audio", track), wanted, `A${track + 1}`);
+    }
+  });
+}
+
+test("audio missing from only the second source is noticed", async () => {
+  const fake = createFakePremiere({ sources: TWO(2, 0) });
+  const error = await failure(handlersFor(fake)("build", twoPlan({ with_audio: ["source-1", "source-2"] }), () => {}));
+  assert.equal(error.code, "audio_missing");
+  assert.match(error.message, /カット 2/);
+  assert.deepEqual(error.details.remains.completed_cuts, [0]);
+});
+
+test("only the last 50 builds are remembered", () => {
+  const ledger = createLedger(fakeStorage());
+  for (let index = 0; index < 51; index += 1) {
+    ledger.begin({ request_id: `r-${index}` });
+    ledger.finish(`r-${index}`, "done", {});
+  }
+  assert.equal(ledger.find("r-0"), null);
+  assert.equal(ledger.find("r-1").state, "done");
+  assert.equal(ledger.find("r-50").state, "done");
 });

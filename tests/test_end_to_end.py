@@ -48,13 +48,15 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         await self.stop_panel()
         logging.disable(logging.NOTSET)
 
-    async def start_panel(self, cut_at: int = 0, token: str = TOKEN) -> None:
+    async def start_panel(self, cut_at: int = 0, token: str = TOKEN, scene: str = "", switch_at: int = 0) -> None:
         self.panel = await asyncio.create_subprocess_exec(
             NODE,
             str(RUNNER),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            env=os.environ | {"PANEL_PORT": str(self.settings.port), "PANEL_TOKEN": token, "PANEL_CUT_AT": str(cut_at)},
+            env=os.environ
+            | {"PANEL_PORT": str(self.settings.port), "PANEL_TOKEN": token}
+            | {"PANEL_CUT_AT": str(cut_at), "PANEL_SCENE": scene, "PANEL_SWITCH_AT": str(switch_at)},
         )
 
     async def stop_panel(self) -> str:
@@ -114,27 +116,74 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((taken["ok"], taken["code"], taken["changed"]), (False, "sequence_exists", False))
         self.assertEqual(await self.sequences_created(), 1)
 
+    async def test_two_sources_with_different_audio(self) -> None:
+        cuts = [
+            {"media_id": f"source-{source}", "in_frame": start, "out_frame": end}
+            for source, start, end in ((1, 100, 160), (2, 300, 390), (1, 120, 150), (2, 10, 30))
+        ]
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel(scene="two-sources")
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+            built = (await client.call_tool("premiere_build_sequence", REQUEST | {"cuts": cuts})).structured_content
+            self.assertTrue(built["ok"], built)
+            self.assertEqual((built["sequence"]["video_clips"], built["sequence"]["audio_clips"]), (4, 6))
+            read = (await client.call_tool("premiere_read_sequence", {})).structured_content
+        for track, starts in (("V1", [0, 60, 150, 180]), ("A1", [0, 60, 150, 180]), ("A2", [0, 150])):
+            self.assertEqual([c["start_frame"] for c in read["clips"] if c["track"] == track], starts, track)
+
+    async def test_a_creation_nobody_can_confirm_is_not_repeated(self) -> None:
+        bridge = Bridge(self.settings)
+        async with Client(create_server(bridge)) as client:
+            await self.start_panel(scene="creation-unknown")
+            await asyncio.wait_for(bridge.connected.wait(), 20)
+            answers = [
+                (await client.call_tool("premiere_build_sequence", REQUEST)).structured_content for _ in range(2)
+            ]
+        async with Client(create_server(Bridge(self.settings))) as client:  # A server that knows nothing about it.
+            answers.append((await client.call_tool("premiere_build_sequence", REQUEST)).structured_content)
+        for answer in answers:
+            self.assertEqual((answer["ok"], answer.get("uncertain"), "changed" in answer), (False, True, False), answer)
+        self.assertEqual(await self.sequences_created(), 1)
+
+    async def run_script(self, folder: str, *arguments: str, typed: str = "") -> tuple[int | None, str]:
+        """The script for the real host. A copy is run, because it writes its files into its own project."""
+        script = Path(folder) / "tests" / "verify_premiere.py"
+        script.parent.mkdir(exist_ok=True)
+        shutil.copy(Path(__file__).parent / "verify_premiere.py", script)
+        environment = {"PREMIERE_MCP_PORT": str(self.settings.port), "PREMIERE_MCP_TOKEN": TOKEN}
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(script),
+            *arguments,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=os.environ | environment | {"PYTHONIOENCODING": "utf-8"},
+        )
+        output, _ = await asyncio.wait_for(process.communicate(typed.encode()), 60)
+        return process.returncode, output.decode()
+
     async def test_the_script_for_the_real_check(self) -> None:
-        """Only that the script itself works. A copy is run, because it writes its files into its own project."""
+        """Only that the script itself works."""
         await self.start_panel()
         with tempfile.TemporaryDirectory() as folder:
-            script = Path(folder) / "tests" / "verify_premiere.py"
-            script.parent.mkdir()
-            shutil.copy(Path(__file__).parent / "verify_premiere.py", script)
-            environment = {"PREMIERE_MCP_PORT": str(self.settings.port), "PREMIERE_MCP_TOKEN": TOKEN}
             for step, checks in (("build", 11), ("reopen", 10)):
-                process = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    str(script),
-                    step,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=os.environ | environment | {"PYTHONIOENCODING": "utf-8"},
-                )
-                output = (await asyncio.wait_for(process.communicate(), 60))[0].decode()
-                self.assertEqual(process.returncode, 0, output)
-                self.assertEqual((output.count("[合格]"), output.count("[不合格]")), (checks, 0), output)
+                code, output = await self.run_script(folder, step)
+                self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
+
+    async def test_the_script_for_the_other_real_checks(self) -> None:
+        for arguments, panel, typed, checks in (
+            (("two",), {"scene": "two-sources"}, "2\n1\n", 4),
+            (("many", "50"), {}, "", 2),
+            (("cutoff",), {"cut_at": 30}, "", 3),
+            (("switch",), {"switch_at": 30}, "", 3),
+        ):
+            with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
+                await self.start_panel(**panel)
+                code, output = await self.run_script(folder, *arguments, typed=typed)
+                self.assertEqual(await self.sequences_created(), 1, output)
+                self.assertEqual((code, output.count("[合格]"), output.count("[不合格]")), (0, checks, 0), output)
 
     async def test_connection_lost_in_the_middle_of_a_build(self) -> None:
         bridge = Bridge(self.settings)

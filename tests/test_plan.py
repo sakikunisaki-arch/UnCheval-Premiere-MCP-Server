@@ -3,6 +3,7 @@ from fractions import Fraction
 
 from pydantic import ValidationError
 
+from tests.test_media_info import XMP
 from uncheval_premiere_mcp_server.plan import Cut, PlanError, make_plan
 
 FRAME = 8475667200
@@ -37,6 +38,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([c["disabled"] for c in wire["cuts"]], [False, True, False])
         self.assertEqual(wire["cuts"][1]["marker"], {"name": "無効カット", "comment": "理由"})
         self.assertIsNone(wire["cuts"][0]["marker"])
+
+    def test_the_panel_is_told_which_sources_have_audio(self) -> None:
+        self.assertEqual(self.make().to_wire()["with_audio"], [])
+        self.assertEqual(self.make(media=[MEDIA[0] | {"xmp": XMP}]).to_wire()["with_audio"], ["m1"])
 
     def test_the_last_frame_may_be_used_but_not_the_one_behind_it(self) -> None:
         self.make([cut(999, 1000)])

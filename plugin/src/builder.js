@@ -107,6 +107,19 @@ function createBuilder(ppro, host, ledger, options = {}) {
     return first;
   }
 
+  /** A source brings the same number of audio clips every time, and at least one if the file says it has audio. */
+  function checkAudio(run, label, mediaId, clips) {
+    const count = clips.filter((clip) => clip.kind === "audio").length;
+    if (!count && run.withAudio.has(mediaId)) {
+      throw new StepError("audio_missing", `${label}: 素材に音声の情報があるのに、音声クリップが 0 本でした。`);
+    }
+    const expected = run.audioCount.get(mediaId);
+    if (expected !== undefined && expected !== count) {
+      throw new StepError("audio_missing", `${label}: 音声が ${expected} 本入るはずが、${count} 本でした。`);
+    }
+    run.audioCount.set(mediaId, count);
+  }
+
   async function placeCut(run, cut) {
     const label = `カット ${cut.index + 1}`;
     const [start, end, sourceIn, sourceOut] = [cut.start, cut.end, cut.in, cut.out].map(BigInt);
@@ -151,12 +164,7 @@ function createBuilder(ppro, host, ledger, options = {}) {
       add(editor.createOverwriteItemAction(media.item, time(start), 0, 0)));
     let clips = await settleNew("素材を置く", () => false);
 
-    const audioTracks = clips.filter((clip) => clip.kind === "audio").length;
-    const expected = run.audioCount.get(cut.media_id);
-    if (expected !== undefined && expected !== audioTracks) {
-      throw new StepError("audio_missing", `${label}: 音声が ${expected} 本入るはずが、${audioTracks} 本でした。`);
-    }
-    run.audioCount.set(cut.media_id, audioTracks);
+    checkAudio(run, label, cut.media_id, clips);
 
     // Only when the source's own In point lies behind the wanted one: make room, or extending the head to the left
     // would run into the cut before.
@@ -259,8 +267,34 @@ function createBuilder(ppro, host, ledger, options = {}) {
     return {
       project, media, progress,
       sequence: null, known: new Set(sequences.map((sequence) => host.idOf(sequence.guid))),
-      audioCount: new Map(), completed: [], step: "準備",
+      unsure: false, // True while Premiere may have made a sequence that is not in `sequence`.
+      withAudio: new Set(plan.with_audio || []), audioCount: new Map(), completed: [], step: "準備",
     };
+  }
+
+  /**
+   * The new sequence in the project: it can be there although the call failed, and it can turn up late.
+   * null only if the project could be read and nothing new is in it. If that is not certain, this throws.
+   */
+  async function lookForNew(run, name) {
+    let problem;
+    for (let attempt = 0; attempt < tries; attempt += 1) {
+      if (attempt) await sleep(pause);
+      problem = null;
+      try {
+        const all = await run.project.getSequences();
+        const fresh = all.filter((sequence) => !run.known.has(host.idOf(sequence.guid)));
+        if (fresh.length) return fresh.find((sequence) => host.sameText(sequence.name, name)) || fresh[0];
+        // The list of a project that is closed or being switched may simply be empty.
+        await host.assertStillActive(run.project);
+        const present = new Set(all.map((sequence) => host.idOf(sequence.guid)));
+        if ([...run.known].some((id) => !present.has(id))) problem = "前からあるシーケンスが一覧にありません。";
+      } catch (error) {
+        problem = String((error && error.message) || error);
+      }
+    }
+    if (problem) throw new Error(problem);
+    return null;
   }
 
   async function createSequence(run, plan) {
@@ -269,23 +303,33 @@ function createBuilder(ppro, host, ledger, options = {}) {
     await host.assertStillActive(run.project);
     let failure = null;
     let made = null;
+    const source = run.media.get(plan.cuts[0].media_id).clip;
+    run.unsure = true; // From here on something may have been made, whatever Premiere answers.
     try {
-      made = await run.project.createSequenceFromMedia(plan.name, [run.media.get(plan.cuts[0].media_id).clip]);
+      made = await run.project.createSequenceFromMedia(plan.name, [source]);
     } catch (error) {
       failure = error;
     }
-    // Look in the project as well: a sequence can be there although the call failed.
-    const fresh = (await run.project.getSequences()).filter((sequence) => !run.known.has(host.idOf(sequence.guid)));
-    if (made && run.known.has(host.idOf(made.guid))) {
-      throw new StepError("not_applied", "Premiere が、新しいシーケンスではなく既存のシーケンスを返しました。");
+    const existing = Boolean(made) && run.known.has(host.idOf(made.guid));
+    const reason = existing ? "Premiere が、新しいシーケンスではなく既存のシーケンスを返しました。"
+      : String((failure && failure.message) || failure || "");
+    if (made && !existing) {
+      run.sequence = made;
+    } else {
+      try {
+        run.sequence = await lookForNew(run, plan.name);
+      } catch (error) {
+        throw new StepError("creation_unknown",
+          `シーケンスを作る操作の後、できたかどうかを確認できませんでした。${reason} / ${error.message}`);
+      }
+      // Nothing new is there. After an answer that names an existing sequence, it is still open what was done.
+      run.unsure = existing;
     }
-    run.sequence = made || fresh.find((sequence) => host.sameText(sequence.name, plan.name)) || fresh[0] || null;
     if (run.sequence) {
       ledger.update(plan.request_id, { sequence_id: host.idOf(run.sequence.guid), sequence_name: run.sequence.name });
     }
-    if (failure || !made) {
-      throw new StepError("action_failed", `シーケンスを作れませんでした。${(failure && failure.message) || ""}`);
-    }
+    if (existing) throw new StepError("not_applied", reason);
+    if (!made) throw new StepError("action_failed", `シーケンスを作れませんでした。${reason}`);
     if (!host.sameText(made.name, plan.name)) {
       throw new StepError("not_applied", `シーケンスの名前が「${made.name}」になりました。`);
     }
@@ -319,9 +363,7 @@ function createBuilder(ppro, host, ledger, options = {}) {
         await createSequence(run, plan);
         run.step = "最初のクリップを外す";
         const first = await clearFirstClips(run);
-        if (first.length) {
-          run.audioCount.set(plan.cuts[0].media_id, first.filter((clip) => clip.kind === "audio").length);
-        }
+        if (first.length) checkAudio(run, "最初のクリップ", plan.cuts[0].media_id, first);
         for (const cut of plan.cuts) await placeCut(run, cut);
         await addMarkers(run, plan.cuts);
         run.step = "素材の In/Out 点の確認";
@@ -342,17 +384,23 @@ function createBuilder(ppro, host, ledger, options = {}) {
       } catch (error) {
         const failure = error instanceof StepError
           ? error : new StepError("unexpected", String((error && error.message) || error));
-        if (!run || !run.sequence) {
-          ledger.forget(plan.request_id);
+        const record = (write) => {
+          // The answer matters more. A record that could not be written is still never built again.
+          try { write(); } catch (_error) { /* See ledger.finish. */ }
+        };
+        const reason = { code: failure.code, message: failure.message };
+        if (run && run.sequence) {
+          const left = await remains(run);
+          // The contents can be read again at any time, so only the summary is stored.
+          record(() => ledger.finish(plan.request_id, "failed", { ...reason, remains: { ...left, contents: null } }));
+          failure.details = { ...failure.details, changed: true, remains: left };
+        } else if (run && run.unsure) {
+          record(() => ledger.finish(plan.request_id, "uncertain", reason));
+          failure.details = { ...failure.details, uncertain: true };
+        } else {
+          record(() => ledger.forget(plan.request_id));
           failure.details = { ...failure.details, changed: false };
-          throw failure;
         }
-        const left = await remains(run);
-        // The contents can be read again at any time, so only the summary is stored.
-        ledger.finish(plan.request_id, "failed", {
-          code: failure.code, message: failure.message, remains: { ...left, contents: null },
-        });
-        failure.details = { ...failure.details, changed: true, remains: left };
         throw failure;
       }
     },
