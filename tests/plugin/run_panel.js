@@ -6,7 +6,8 @@
 // existing (a sequence is open already), refused (every build stops before anything is made), damaged (adding the
 // marker shortens the first cut), dies (the panel is gone at the first question about the status after a build), slow
 // (a build takes long enough to be cut off), slow-silent (slow, without audio, and nothing is known about that),
-// forgets (slow, and the panel knows nothing about earlier builds), or
+// forgets (slow, and the panel knows nothing about earlier builds), marked (the source has In/Out points in the
+// middle, like the one of the real check that failed), or
 // creation-unknown (creating fails after the fact, and the list of sequences cannot be read any more).
 "use strict";
 
@@ -30,6 +31,7 @@ const scenes = {
   slow: { slow: 3 },
   "slow-silent": { slow: 3, sources: [{ name: "a.mov", frames: 5000, id: "source-1", audioTracks: 0 }] },
   forgets: { slow: 3 },
+  marked: { sources: [{ name: "a.mov", frames: 3598, id: "source-1", markIn: 1198, markOut: 1459 }] },
   refused: { onList: () => { throw new Error("list failed"); } },
   "creation-unknown": {
     afterCreate: () => { blind = true; throw new Error("creation failed"); },

@@ -12,6 +12,9 @@
 //  * Clips must never lie on top of each other. What a real one does then is not known, so it is an error here.
 //  * Adobe does not say in which order the actions of one transaction are carried out (option reverse).
 //  * slow makes every change take that many milliseconds, so that something can happen in the middle of a build.
+//  * Premiere 26.5.4 keeps the clips of a track in a list. A new clip goes in at its place in time, but moving a clip
+//    past another one does not change the list. The end of the sequence is the end of the last clip in the list.
+//  * The sound of a source can be a little longer than its picture (audioTail of the source, in ticks).
 //  * A source without In/Out points answers with a large negative time, as Premiere 26.5.4 does.
 "use strict";
 
@@ -45,8 +48,8 @@ function createFakePremiere(options = {}) {
 
   class Media {
     constructor({ name, frames, id = newId("media"), fps = 29.97, start = 0n, xmp = "", markIn = 0, markOut = frames,
-      audioTracks = settings.audioTracks }) {
-      Object.assign(this, { name, id, fps, xmp, audioTracks, length: BigInt(frames) * FRAME });
+      audioTracks = settings.audioTracks, audioTail = 0n }) {
+      Object.assign(this, { name, id, fps, xmp, audioTracks, audioTail, length: BigInt(frames) * FRAME });
       this.startTicks = BigInt(start) * FRAME;
       this.marks = { in: BigInt(markIn) * FRAME, out: BigInt(markOut) * FRAME };
     }
@@ -123,7 +126,10 @@ function createFakePremiere(options = {}) {
     async getTimebase() { return String(settings.timebase || FRAME); }
     async getSequenceVideoTimeDisplayFormat() { return { type: Constants.VideoDisplayFormatType.FPS_29_97 }; }
     async getZeroPoint() { return time(0n); }
-    async getEndTime() { return time(this.clips.reduce((end, clip) => (clip.end > end ? clip.end : end), 0n)); }
+    async getEndTime() {
+      const last = new Map(this.clips.map((clip) => [clip.kind + clip.track, clip.end])); // The last one of each track.
+      return time([...last.values()].reduce((end, one) => (one > end ? one : end), 0n));
+    }
     async getVideoTrackCount() { return 3; }
     async getAudioTrackCount() { return 3; }
     assertNoOverlap(clip, name) {
@@ -134,7 +140,7 @@ function createFakePremiere(options = {}) {
     track(kind, index) {
       return { getTrackItems: () => {
         const found = this.clips.filter((clip) => clip.kind === kind && clip.track === index)
-          .sort((a, b) => (a.start < b.start ? -1 : 1)).map((clip) => new TrackItem(this, clip));
+          .map((clip) => new TrackItem(this, clip));
         if (settings.onItems) settings.onItems(found.length);
         return found;
       } };
@@ -142,9 +148,9 @@ function createFakePremiere(options = {}) {
     async getVideoTrack(index) { return this.track("video", index); }
     async getAudioTrack(index) { return this.track("audio", index); }
     overwrite(media, start) {
-      const end = start + media.marks.out - media.marks.in;
       const lanes = [["video", 0], ...Array.from({ length: media.audioTracks }, (_, track) => ["audio", track])];
       for (const [kind, track] of lanes) {
+        const end = start + media.marks.out - media.marks.in + (kind === "audio" ? media.audioTail : 0n);
         this.clips = this.clips.flatMap((clip) => {
           if (clip.kind !== kind || clip.track !== track || clip.end <= start || clip.start >= end) return [clip];
           const parts = [];
@@ -152,7 +158,9 @@ function createFakePremiere(options = {}) {
           if (clip.end > end) parts.push({ ...clip, start: end, in: clip.in + end - clip.start });
           return parts;
         });
-        this.clips.push({ kind, track, media, start, end, in: media.marks.in, disabled: false });
+        const clip = { kind, track, media, start, end, in: media.marks.in, disabled: false };
+        const next = this.clips.findIndex((one) => one.kind === kind && one.track === track && one.start >= end);
+        this.clips.splice(next < 0 ? this.clips.length : next, 0, clip);
       }
     }
   }

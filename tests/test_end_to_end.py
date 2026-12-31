@@ -245,10 +245,11 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             (("two",), {"scene": "two-sources"}, "2\n1\n", 5),
             (("many", "50"), {}, "", 3),
             (("many", "50", "--whole"), {}, "", 3),
+            (("many", "50", "--whole"), {"scene": "marked"}, "", 3),
             (("cutoff",), {"scene": "slow"}, "", 5),
             (("switch",), {"switch_at": 30}, "", 4),
         ):
-            with self.subTest(arguments[0]), tempfile.TemporaryDirectory() as folder:
+            with self.subTest(arguments, panel=panel), tempfile.TemporaryDirectory() as folder:
                 await self.start_panel(**panel)
                 code, output = await self.run_script(folder, *arguments, typed=typed)
                 self.assertEqual(await self.sequences_created(), 1, output)
@@ -256,7 +257,8 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
                 if arguments[0] == "many":
                     batches = re.search(r"見積もり: \d+ 個（上限 10000 個） / 分割数: (\d+)", output)
                     self.assertIsNotNone(batches, output)
-                    self.assertEqual(int(batches[1]) > 1, "--whole" in arguments, output)  # Long and short stretches.
+                    # The whole of the long source does not fit into one batch.
+                    self.assertEqual(int(batches[1]) > 1, "--whole" in arguments and not panel, output)
 
     async def test_the_script_shows_the_estimate_of_a_build_that_was_refused(self) -> None:
         await self.start_panel()

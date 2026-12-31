@@ -183,6 +183,16 @@ def differences(plan: Plan, answer: dict[str, Any]) -> list[str]:
             f"total length: expected {total} ticks ({plan.total_frames} frames), found {sequence['end']} ticks"
         )
 
+    # Premiere keeps the clips of a track in a list. If its order is not that of time, Premiere itself goes wrong with
+    # the sequence (its end, at least), although every clip is in the right place.
+    places: dict[str, list[int]] = {}
+    for clip in sequence["clips"]:
+        track = f"{'V' if clip['kind'] == 'video' else 'A'}{clip['track'] + 1}"
+        places.setdefault(track, []).append(int(clip["start"]))
+    mixed = [track for track, starts in places.items() if starts != sorted(starts)]
+    if mixed:
+        found.append(f"{', '.join(mixed)}: Premiere does not keep the clips in the order of time")
+
     video = sorted((c for c in sequence["clips"] if c["kind"] == "video"), key=lambda c: (int(c["start"]), c["track"]))
     audio = [c for c in sequence["clips"] if c["kind"] == "audio"]
     if len(video) != len(plan.cuts):

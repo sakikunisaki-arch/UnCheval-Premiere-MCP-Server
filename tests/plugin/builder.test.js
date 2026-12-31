@@ -24,8 +24,8 @@ const handlersFor = (fake, storage = fakeStorage(), more = {}) =>
   createHandlers(fake.ppro, storage, { sleep: async () => {}, tries: 2, ...more });
 /** So little room that every cut is a batch of its own. */
 const ONE_BY_ONE = { room: 1n };
+/** In the order in which Premiere itself keeps the clips, which has to be the order of time. */
 const placed = (sequence, kind) => sequence.clips.filter((clip) => clip.kind === kind)
-  .sort((a, b) => (a.start < b.start ? -1 : 1))
   .map((clip) => [clip.start / FRAME, clip.end / FRAME, clip.in / FRAME, clip.disabled].map((v) => (typeof v === "bigint" ? Number(v) : v)));
 const EXPECTED = [[0, 60, 100, false], [60, 150, 300, true], [150, 180, 120, false]];
 const failure = async (promise) => {
@@ -383,7 +383,6 @@ for (const [first, second] of [[2, 1], [1, 2], [3, 0], [0, 2]]) {
     const [sequence] = fake.sequences;
     const rows = [[0, 60, 100, false, "source-1"], [60, 150, 300, true, "source-2"], [150, 180, 120, false, "source-1"], [180, 200, 10, false, "source-2"]];
     const found = (kind, track) => sequence.clips.filter((clip) => clip.kind === kind && clip.track === track)
-      .sort((a, b) => (a.start < b.start ? -1 : 1))
       .map((clip) => [Number(clip.start / FRAME), Number(clip.end / FRAME), Number(clip.in / FRAME), clip.disabled, clip.media.id]);
     assert.deepEqual(found("video", 0), rows);
     for (let track = 0; track < 3; track += 1) {
@@ -395,22 +394,36 @@ for (const [first, second] of [[2, 1], [1, 2], [3, 0], [0, 2]]) {
 
 test("nothing of a long source is left over behind a shorter one, whatever their order", async () => {
   const sources = [["long", 9000, 2], ["short", 400, 1], ["middle", 3000, 3], ["marked", 5000, 2]]
-    .map(([id, frames, audioTracks]) => ({ name: `${id}.mov`, id, frames, audioTracks, ...(id === "marked" ? { markIn: 700, markOut: 900 } : {}) }));
+    .map(([id, frames, audioTracks]) => ({ name: `${id}.mov`, id, frames, audioTracks, audioTail: SECOND / 2n / BigInt(audioTracks),
+      ...(id === "marked" ? { markIn: 200, markOut: 900 } : {}) }));
   const cuts = Array.from({ length: 24 }, (_, index) => {
     const { id } = sources[(index * 7 + (index >> 2)) % 4];
     const from = (index * 53) % 380;
     return cut(index, index * 12, from, from + 12, { media_id: id, disabled: index % 5 === 0 });
   });
-  for (const more of [{}, { room: 90n * SECOND }]) {
-    const fake = createFakePremiere({ sources });
+  for (const [more, inPoint] of [[{}, "trim"], [{}, "slip"], [{ room: 90n * SECOND }, "trim"], [{ room: 900n * SECOND }, "slip"]]) {
+    const fake = createFakePremiere({ sources, inPoint });
     await handlersFor(fake, fakeStorage(), more)("build", fixedPlan({ cuts }), () => {});
+    assert.equal((await fake.sequences[0].getEndTime()).ticks, cuts.at(-1).end);
     const [sequence] = fake.sequences;
     for (const lane of ["video0", "audio0", "audio1", "audio2"]) {
       const wanted = cuts.filter((one) => lane === "video0" || sources.find((source) => source.id === one.media_id).audioTracks > Number(lane[5]));
-      assert.deepEqual(sequence.clips.filter((clip) => clip.kind + clip.track === lane).sort((a, b) => (a.start < b.start ? -1 : 1))
+      assert.deepEqual(sequence.clips.filter((clip) => clip.kind + clip.track === lane)
         .map((clip) => [String(clip.start), String(clip.end), String(clip.in), clip.disabled, clip.media.id]),
       wanted.map((one) => [one.start, one.end, one.in, one.disabled, one.media_id]), lane);
     }
+  }
+});
+
+test("sound that is a little longer than its picture is not left over behind another source", async () => {
+  for (const [first, second] of [[3000, 2000], [3000, 3000], [2000, 3000]]) {
+    const fake = createFakePremiere({ sources: [
+      { name: "a.mov", frames: first, id: "source-1", audioTail: SECOND / 2n },
+      { name: "b.mov", frames: second, id: "source-2" },
+    ] });
+    const cuts = spreadCuts(12, 0, 200).map((one, index) => (index % 3 === 2 ? { ...one, media_id: "source-2" } : one));
+    await handlersFor(fake)("build", fixedPlan({ cuts }), () => {});
+    for (const kind of ["video", "audio"]) assert.deepEqual(placed(fake.sequences[0], kind), rowsOf(cuts));
   }
 });
 
@@ -630,3 +643,27 @@ test("In/Out points that cannot be read are given room for the worst case", asyn
     assert.deepEqual(placed(fake.sequences[0], "video"), EXPECTED, `marks ${markIn}-${markOut}`);
   }
 });
+
+for (const [what, frames, count, fits] of [
+  ["2 h and 1 h", [2 * HOUR, HOUR], 50, true],
+  ["2 h and 10 seconds", [2 * HOUR, 300], 50, true],
+  ["2 h and 10 seconds", [2 * HOUR, 300], 500, false],
+]) {
+  test(`${count} cuts from two sources of ${what} ${fits ? "keep their order and stay below the limit" : "are refused before anything is made"}`, async () => {
+    let items = 0;
+    const sources = frames.map((length, index) => ({ name: `${index}.mov`, frames: length, id: `source-${index + 1}` }));
+    const fake = createFakePremiere({ sources, onItems: (some) => { items += some; } });
+    const [long, short] = frames.map((length) => spreadCuts(count, 0, length));
+    const cuts = long.map((one, index) => (index % 2 ? { ...short[index], media_id: "source-2" } : one));
+    const handle = handlersFor(fake);
+    if (!fits) {
+      const error = await failure(handle("build", fixedPlan({ cuts }), () => {}));
+      assert.deepEqual([error.code, error.details.changed, fake.sequences.length], ["too_many_clips", false, 0]);
+      return;
+    }
+    const result = await handle("build", fixedPlan({ cuts }), () => {});
+    await handle("read_sequence", { id: result.sequence_id });
+    for (const kind of ["video", "audio"]) assert.deepEqual(placed(fake.sequences[0], kind), rowsOf(cuts));
+    assert.ok(items <= result.estimated_clips && result.estimated_clips <= LIMIT, `${items}, estimated ${result.estimated_clips}`);
+  });
+}

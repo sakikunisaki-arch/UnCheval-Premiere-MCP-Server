@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A local MCP server and a UXP plugin that put a cut list made by the UnCheval editing app on a **new** Adobe Premiere sequence, and read it back to check it.
 
-It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The sequence of the fixed test was still the same after saving and reopening the project. **With 0.1.1 and 0.1.2, Premiere crashed with 100 cuts.** 0.1.3 places the cuts in a new way, and the fixed test, 50 cuts and 100 cuts passed. 100 cuts were tried only twice, so it is not certain that the crash is gone: always save the project before placing cuts. **The current 0.1.4 adds safeguards for long sources and many cuts, and has not been checked on a real host yet.** Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
+It is for Premiere v26.5 or later; v25 is not supported. **The only real host it has been checked with is macOS / Premiere 26.5.4.** The connection (also with a panel installed from a `.ccx` file), a fixed test with three cuts, and use from Claude Code (reading, building and reading back) passed. The sequence of the fixed test was still the same after saving and reopening the project. **With 0.1.1 and 0.1.2, Premiere crashed with 100 cuts.** 0.1.3 places the cuts in a new way, and the fixed test, 50 cuts and 100 cuts passed. 100 cuts were tried only six times from 0.1.3 to 0.1.5, so it is not certain that the crash is gone: always save the project before placing cuts. With 0.1.4, 50 cuts from all over a source with In/Out points failed: every cut was in the right place, but Premiere kept them in another order than on the timeline and reported a wrong length for the sequence. The same should happen with 0.1.3 when sources of different lengths are mixed. **The current 0.1.5 fixes this: the same 50 cuts, the fixed test and 100 cuts passed on the real host.** They were still right after saving and reopening. Four cuts from two sources of different lengths passed too. Of sources longer than an hour, only 50 cuts from a two-hour test clip have been tried, once, and they passed. Other AI apps, Windows and versions other than v26.5.4 have not been checked. See the [results](docs/実機確認結果.md) (Japanese).
 
 This is an independent project. It is not made, endorsed or supported by Adobe. Adobe Premiere is a trademark of Adobe.
 
@@ -108,7 +108,7 @@ Examples for Windows are in `configs/lmstudio_mcp.json` and `configs/antigravity
 
 ## Automated tests
 
-There are 147 tests: 72 in Python and 75 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
+There are 151 tests: 72 in Python and 79 for the panel. They do not need Premiere. Run `uv sync` from the setup first. The end-to-end and panel tests need Node.js 22 or later.
 
 The 72 Python tests:
 
@@ -116,7 +116,7 @@ The 72 Python tests:
 uv run python -m unittest discover -s tests
 ```
 
-The 75 panel tests:
+The 79 panel tests:
 
 ```bash
 node --test "tests/plugin/*.test.js"

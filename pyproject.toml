@@ -1,6 +1,6 @@
 [project]
 name = "uncheval-premiere-mcp-server"
-version = "0.1.4"
+version = "0.1.5"
 description = "Local MCP server and UXP panel that place an UnCheval cut list on a new Adobe Premiere sequence and read it back (proof of concept)."
 readme = "README.md"
 license = "MIT"
